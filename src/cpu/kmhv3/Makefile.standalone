@@ -1,0 +1,67 @@
+# Fast (<2s incremental) standalone C++20 build for KMHv3 1:1 RTL-aligned core library.
+# Completely decoupled from scons/gem5.opt link loop.
+SHELL := /bin/bash
+
+KMH_DIR      := $(CURDIR)
+XS_GEM5_SRC  := $(abspath $(KMH_DIR)/../..)
+BUILD_DIR    ?= $(KMH_DIR)/build_standalone
+
+CXX          ?= g++
+CXXFLAGS     ?= -std=c++20 -O2 -Wall -Wextra -MMD -MP -I$(XS_GEM5_SRC) -I$(KMH_DIR)
+AR           ?= ar
+
+# Per-worker safe default (-j4 * 5 workers = 20 <= 24 cores on ps1)
+JOBS         ?= 4
+
+CORE_SRCS := \
+    $(KMH_DIR)/top/axi4_flash.cc \
+    $(KMH_DIR)/top/axi4_ram.cc \
+    $(KMH_DIR)/top/sim_top.cc \
+    $(wildcard $(KMH_DIR)/frontend/*.cc) \
+    $(wildcard $(KMH_DIR)/ctrlblock/*.cc) \
+    $(wildcard $(KMH_DIR)/backend/*.cc) \
+    $(wildcard $(KMH_DIR)/mem/*.cc) \
+    $(wildcard $(KMH_DIR)/uncore/*.cc)
+
+REL_SRCS  := $(patsubst $(KMH_DIR)/%.cc,%.cc,$(CORE_SRCS))
+CORE_OBJS := $(patsubst %.cc,$(BUILD_DIR)/obj/%.o,$(REL_SRCS))
+CORE_DEPS := $(CORE_OBJS:.o=.d)
+
+LIB_TARGET := $(BUILD_DIR)/libkmhv3_core.a
+TEST_PRIMS := $(BUILD_DIR)/test_kmhv3_primitives
+TEST_PIPE  := $(BUILD_DIR)/test_kmhv3_pipeline
+RUNNER     := $(BUILD_DIR)/kmhv3_standalone_runner
+
+.PHONY: all lib runner test clean
+
+all: lib $(TEST_PRIMS) $(TEST_PIPE) $(RUNNER)
+
+lib: $(LIB_TARGET)
+
+runner: $(RUNNER)
+
+$(BUILD_DIR)/obj/%.o: $(KMH_DIR)/%.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(LIB_TARGET): $(CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(TEST_PRIMS): $(KMH_DIR)/tests/test_kmhv3_primitives.cc $(LIB_TARGET)
+	$(CXX) $(CXXFLAGS) $< $(LIB_TARGET) -lzstd -ldl -o $@
+
+$(TEST_PIPE): $(KMH_DIR)/tests/test_kmhv3_pipeline.cc $(LIB_TARGET)
+	$(CXX) $(CXXFLAGS) $< $(LIB_TARGET) -lzstd -ldl -o $@
+
+$(RUNNER): $(KMH_DIR)/tests/kmhv3_standalone_runner.cc $(LIB_TARGET)
+	$(CXX) $(CXXFLAGS) $< $(LIB_TARGET) -lzstd -ldl -o $@
+
+test: $(TEST_PRIMS) $(TEST_PIPE) $(RUNNER)
+	timeout 30s $(TEST_PRIMS)
+	timeout 30s $(TEST_PIPE)
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+-include $(CORE_DEPS)

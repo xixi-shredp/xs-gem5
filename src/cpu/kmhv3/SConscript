@@ -1,0 +1,52 @@
+Import('*')
+
+SimObject('top/KMHv3CPU.py', sim_objects=['KMHv3CPU'])
+
+kmhv3_cxx20 = {'CXXFLAGS': ['-std=c++20']}
+
+# Top level
+Source('top/axi4_flash.cc', append=kmhv3_cxx20)
+Source('top/axi4_ram.cc', append=kmhv3_cxx20)
+Source('top/sim_top.cc', append=kmhv3_cxx20)
+Source('top/kmhv3_cpu.cc', append=kmhv3_cxx20)
+
+# Frontend
+Source('frontend/ifu.cc', append=kmhv3_cxx20)
+Source('frontend/bpu.cc', append=kmhv3_cxx20)
+Source('frontend/ftq.cc', append=kmhv3_cxx20)
+Source('frontend/ibuffer.cc', append=kmhv3_cxx20)
+Source('frontend/icache.cc', append=kmhv3_cxx20)
+Source('frontend/itlb.cc', append=kmhv3_cxx20)
+Source('frontend/frontend.cc', append=kmhv3_cxx20)
+
+# CtrlBlock
+Source('ctrlblock/decode.cc', append=kmhv3_cxx20)
+Source('ctrlblock/rename.cc', append=kmhv3_cxx20)
+Source('ctrlblock/dispatch.cc', append=kmhv3_cxx20)
+Source('ctrlblock/rob.cc', append=kmhv3_cxx20)
+Source('ctrlblock/lsq_enq_ctrl.cc', append=kmhv3_cxx20)
+Source('ctrlblock/redirect_gen.cc', append=kmhv3_cxx20)
+Source('ctrlblock/ctrlblock.cc', append=kmhv3_cxx20)
+
+# Backend
+Source('backend/datapath.cc', append=kmhv3_cxx20)
+Source('backend/int_region.cc', append=kmhv3_cxx20)
+Source('backend/fp_region.cc', append=kmhv3_cxx20)
+Source('backend/vec_region.cc', append=kmhv3_cxx20)
+Source('backend/backend.cc', append=kmhv3_cxx20)
+
+# MemBlock
+Source('mem/load_units.cc', append=kmhv3_cxx20)
+Source('mem/store_units.cc', append=kmhv3_cxx20)
+Source('mem/std_units.cc', append=kmhv3_cxx20)
+Source('mem/lsq.cc', append=kmhv3_cxx20)
+Source('mem/sbuffer.cc', append=kmhv3_cxx20)
+Source('mem/dcache.cc', append=kmhv3_cxx20)
+Source('mem/ptw.cc', append=kmhv3_cxx20)
+Source('mem/dtlb.cc', append=kmhv3_cxx20)
+Source('mem/memblock.cc', append=kmhv3_cxx20)
+
+# Uncore
+Source('uncore/coupled_l2.cc', append=kmhv3_cxx20)
+Source('uncore/open_llc.cc', append=kmhv3_cxx20)
+Source('uncore/soc_devices.cc', append=kmhv3_cxx20)

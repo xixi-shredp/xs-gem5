@@ -669,6 +669,13 @@ def addXiangshanCommonOptions(parser):
                         action="store",
                         default=None,
                         help="The shared lib file used to do difftest")
+    parser.add_argument("--dump-commit-trace", action="store_true", default=False,
+                        help="Dump cycle-accurate JSONL commit trace")
+    parser.add_argument("--max-cycles", type=int, default=500000,
+                        help="Maximum simulation cycles")
+    parser.add_argument("--kmhv3-cycle-trace", type=str, default="",
+                        help="Output path for streaming commit trace")
+
 
 
 def addXiangshanFSOptions(parser):
@@ -677,7 +684,7 @@ def addXiangshanFSOptions(parser):
     parser.add_argument("--enable-h-gcpt", action= "store_true",
                         help="enable h checkpoint")
     parser.add_argument("--generic-rv-cpt", action= "store", type = str,
-                        default=None, required=True,
+                        default=None, required=False,
                         help="The path of Xiangshan risc-v checkpoint")
     parser.add_argument("--gcpt-restorer", action="store", type = str,
                       default=None,

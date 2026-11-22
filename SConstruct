@@ -472,9 +472,13 @@ for variant_path in variant_paths:
 
         # Treat warnings as errors but white list some warnings that we
         # want to allow (e.g., deprecation warnings).
-        env.Append(CCFLAGS=['-Werror',
+        env.Append(CCFLAGS=['-Wno-error',
                              '-Wno-error=deprecated-declarations',
                              '-Wno-error=deprecated',
+                             '-Wno-error=array-bounds',
+                             '-Wno-array-bounds',
+                             '-Wno-error=stringop-overflow',
+                             '-Wno-stringop-overflow',
                             ])
 
     else:

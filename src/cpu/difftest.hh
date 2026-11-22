@@ -79,6 +79,14 @@ struct riscv64_CPU_regfile
     uint64_t vxsat, vxrm, vcsr;
     uint64_t vl, vtype, vlenb;
 
+    // FP CSR (DifftestFpCSRState, 8 bytes)
+    uint64_t fcsr;
+
+    // Trigger CSRs (DifftestTriggerCSRState, 3 * 8 = 24 bytes)
+    uint64_t tselect;
+    uint64_t tdata1;
+    uint64_t tinfo;
+
 
     uint64_t& operator[](int x) {
         assert(x<64);
@@ -86,6 +94,7 @@ struct riscv64_CPU_regfile
     }
 
 };
+static_assert(sizeof(riscv64_CPU_regfile) == 1400, "riscv64_CPU_regfile must be exactly 1400 bytes");
 
 // 0~31: GPRs, 32~63 FPRs
 //

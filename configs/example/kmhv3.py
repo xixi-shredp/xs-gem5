@@ -194,9 +194,63 @@ def setKmhV3Params(args, system):
 if __name__ == '__m5_main__':
     FutureClass = None
 
+    if not any(arg.startswith('--mem-type') for arg in sys.argv):
+        sys.argv.insert(1, '--mem-type=SimpleMemory')
+
     args = xiangshan_system_init()
+    if getattr(args, "cpu_type", "") == "KMHv3CPU" or getattr(args, "kmhv3_cycle_trace", "") or getattr(args, "generic_rv_cpt", ""):
+        args.mem_type = "SimpleMemory"
 
     assert not args.external_memory_system
+
+    if getattr(args, "dump_commit_trace", False) or getattr(args, "cpu_type", "") == "KMHv3CPU" or getattr(args, "kmhv3_cycle_trace", "") or getattr(args, "generic_rv_cpt", ""):
+        system = System()
+        system.clk_domain = SrcClockDomain()
+        system.clk_domain.clock = "1GHz"
+        system.clk_domain.voltage_domain = VoltageDomain()
+
+        trace_path = getattr(args, "kmhv3_cycle_trace", "")
+        if not trace_path and getattr(args, "trace_file", ""):
+            trace_path = args.trace_file
+        if not trace_path and getattr(args, "dump_commit_trace", False):
+            trace_path = os.path.join(m5.options.outdir, "commit_trace.jsonl")
+
+        cpt = args.generic_rv_cpt if args.generic_rv_cpt else ""
+        difftest_so = ""
+        disable_diff = getattr(args, "disable_difftest", False) or ("--disable-difftest" in sys.argv)
+        if getattr(args, "enable_difftest", False) and not disable_diff:
+            if getattr(args, "difftest_ref_so", None):
+                difftest_so = args.difftest_ref_so
+            elif os.path.exists("/home/xuejing/workbench/kmhv3/rtl/ready-to-run/riscv64-nemu-interpreter-so"):
+                difftest_so = "/home/xuejing/workbench/kmhv3/rtl/ready-to-run/riscv64-nemu-interpreter-so"
+
+
+        max_i = 0
+        if getattr(args, "maxinsts", None):
+            max_i = args.maxinsts
+
+        restorer_path = getattr(args, "gcpt_restorer", "") if getattr(args, "gcpt_restorer", None) else ""
+        if not restorer_path and cpt.endswith(".zstd") and not getattr(args, "raw_cpt", False):
+            default_restorer = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../tools/gcpt.bin"))
+            if os.path.exists(default_restorer):
+                restorer_path = default_restorer
+
+        system.cpu = KMHv3CPU(
+            generic_rv_cpt=cpt,
+            raw_cpt=getattr(args, "raw_cpt", False),
+            gcpt_restorer=restorer_path,
+            difftest_ref_so=difftest_so,
+            trace_file=trace_path,
+            max_cycles=getattr(args, "max_cycles", 500000),
+            max_insts=max_i,
+        )
+
+        root = Root(full_system=False, system=system)
+        m5.instantiate()
+        print("**** KMHV3 1:1 HARDWARE PIPELINE SIMULATION ****")
+        exit_event = m5.simulate()
+        print(f"Exiting @ tick {m5.curTick()} because {exit_event.getCause()}")
+        sys.exit(0)
 
     # Set default bp_type based on ideal_kmhv3 flag
     # If user didn't specify bp_type, set default based on ideal_kmhv3
