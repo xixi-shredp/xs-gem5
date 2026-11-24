@@ -159,6 +159,16 @@ void DCache::reset() {
     wfi_safe_entries_next_.fill(false);
     sms_agt_evict_valid_ = sms_agt_evict_valid_next_ = false;
     sms_agt_evict_vaddr_ = sms_agt_evict_vaddr_next_ = 0;
+    wbq_c_beats_left_.fill(false); wbq_c_beats_left_next_.fill(false);
+    wbq_c_state_oh_.fill(0);       wbq_c_state_oh_next_.fill(0);
+    cmo_state_ = cmo_state_next_ = 0;
+    cmo_req_opcode_ = cmo_req_opcode_next_ = 0;
+    cmo_req_address_ = cmo_req_address_next_ = 0;
+    cmo_denied_ = cmo_denied_next_ = false;
+    cmo_corrupt_ = cmo_corrupt_next_ = false;
+    cmo_no_pending_ = cmo_no_pending_next_ = true;
+    cmo_chan_sel_reg_ = cmo_chan_sel_reg_next_ = false;
+    cmo_wfi_safe_reg_ = cmo_wfi_safe_reg_next_ = false;
     io = IO{};
 }
 
@@ -180,8 +190,22 @@ void DCache::evalComb() {
     probe_sel_bits_next_  = probe_sel_bits_;
     wbq_next_ = wbq_;
     wbq_req_data_reg_next_ = wbq_req_data_reg_;
+    wbq_c_beats_left_next_ = wbq_c_beats_left_;
+    wbq_c_state_oh_next_   = wbq_c_state_oh_;
+    cmo_state_next_        = cmo_state_;
+    cmo_req_opcode_next_   = cmo_req_opcode_;
+    cmo_req_address_next_  = cmo_req_address_;
+    cmo_denied_next_       = cmo_denied_;
+    cmo_corrupt_next_      = cmo_corrupt_;
+    cmo_no_pending_next_   = cmo_no_pending_;
+    cmo_chan_sel_reg_next_ = false;
     d_beat_cnt_next_ = d_beat_cnt_;
     l2_pf_store_only_reg_next_ = io.l2_pf_store_only;
+
+    io.cmo_req_ready    = (cmo_state_ == 0);
+    io.cmo_resp_valid   = (cmo_state_ == 3);
+    io.cmo_resp_denied  = cmo_denied_;
+    io.cmo_resp_corrupt = cmo_corrupt_;
 
     for (int i = 0; i < 2; ++i) {
         io.sta[i].req_ready  = false;
@@ -252,13 +276,13 @@ void DCache::evalComb() {
         if (mshrs_[e].valid && mshrs_[e].hasStore) any_store_mshr = true;
     }
     for (int p = 0; p < 4; ++p) {
-        if (mq_pipe_regs_[p].alloc && !mq_pipe_regs_[p].cancel && mq_pipe_regs_[p].req.isFromStore)
+        if ((mq_pipe_regs_[p].merge || mq_pipe_regs_[p].alloc) && mq_pipe_regs_[p].req.isFromStore)
             any_store_mshr = true;
     }
     io.mshrFull = (free_mshr_cnt == 0);
     io.mshr_store_empty = !any_store_mshr;
 
-    bool all_wfi_safe = true;
+    bool all_wfi_safe = cmo_wfi_safe_reg_;
     for (unsigned e = 0; e < NMshr; ++e) {
         if (!wfi_safe_entries_[e]) all_wfi_safe = false;
     }
@@ -313,7 +337,7 @@ void DCache::evalComb() {
             lp_s1_real_hit[w] = lp_s1_tag_match[w] && tr.has_perm && (tr.next_coh == coh);
 
             bool is_pf = (lp_s1_[w].req.instrtype == DCACHE_PREFETCH_SOURCE);
-            if (!is_pf && !io.load[w].s1_kill_data_read) {
+            if (!is_pf) {
                 bda_read[w].valid     = true;
                 bda_read[w].set       = lp_s1_[w].idx;
                 bda_read[w].way_en    = match_mask;
@@ -455,6 +479,10 @@ void DCache::evalComb() {
     mp_s3_fire_next_ = false;
     bool mp_s3_data_write_valid = false;
     uint32_t mp_s3_data_write_bmask = 0;
+    bool mp_meta_write_valid = false;
+    uint8_t mp_meta_write_idx = 0;
+    uint8_t mp_meta_write_way_en = 0;
+    uint8_t mp_meta_write_coh = COH_NOTHING;
     std::array<uint8_t, 64> mp_s3_data_write_line{};
     WbqEntry wbq_enq_entry{};
 
@@ -507,7 +535,7 @@ void DCache::evalComb() {
         }
 
         const bool amo_wait_alu = s3_is_amo && !s3_is_lr && !s3_is_sc && !s3_is_cas &&
-                                  (mp_s3_.req.cmd >= MemOpCmd::M_XA_SWAP && mp_s3_.req.cmd <= MemOpCmd::M_XA_MAXU);
+                                  isAmoArithOrSwapCmd(mp_s3_.req.cmd);
 
         bool do_amoalu = amo_wait_alu && !mp_s3_.s_amoalu;
         if (do_amoalu) {
@@ -530,19 +558,24 @@ void DCache::evalComb() {
 
         uint64_t wb_addr = probe_wb ? getBlockAddr(mp_s3_.req.addr)
                                     : ((mp_s3_.evict_tag << 12) | (mp_s3_.req.vaddr & 0xFC0ULL));
-        bool wb_ready = !need_wb || (wbq_has_free && !wbqConflictsAddr(wb_addr));
+        // MainPipe.scala:830-842 & WritebackQueue.scala:382-385:
+        // io.wb.ready is driven by free entry availability & address conflict check unconditionally;
+        // s3_miss_can_go and s3_probe_can_go gate on io.wb.ready even when need_wb is false.
+        bool io_wb_ready = wbq_has_free && !wbqConflictsAddr(wb_addr);
 
         bool s3_can_go = false;
         if (mp_s3_.req.probe) {
-            s3_can_go = wb_ready;
+            s3_can_go = io_wb_ready;
         } else if (mp_s3_.req.miss) {
-            s3_can_go = wb_ready && (!amo_wait_alu || mp_s3_.s_amoalu);
+            s3_can_go = io_wb_ready && (!amo_wait_alu || mp_s3_.s_amoalu);
+        } else if (mp_s3_.req.replace) {
+            s3_can_go = (mp_s3_.coh == COH_NOTHING) || io_wb_ready;
         } else if (mp_s3_.req.isStore) {
             s3_can_go = true;
         } else if (mp_s3_.req.isAMO) {
             s3_can_go = s3_sc_fail || (!amo_wait_alu || mp_s3_.s_amoalu);
-        } else if (mp_s3_.req.isPrefetch || mp_s3_.req.replace) {
-            s3_can_go = wb_ready;
+        } else if (mp_s3_.req.isPrefetch) {
+            s3_can_go = true;
         }
 
         if (s3_can_go) {
@@ -552,6 +585,31 @@ void DCache::evalComb() {
             mp_s3_next_.s_amoalu = false;
 
             uint8_t set_idx = getIdx(mp_s3_.req.vaddr);
+            // MainPipe.scala:645-668, 864-876, 1005-1008: io.meta_write (L1CohMetaArray s0_way_wen)
+            if (!mp_s3_.req.replace) {
+                mp_meta_write_idx    = set_idx;
+                mp_meta_write_way_en = mp_s3_.way_en;
+                if (mp_s3_.req.miss) {
+                    mp_meta_write_valid = true;
+                    mp_meta_write_coh   = cohOnGrant(mp_s3_.req.cmd, mp_s3_.grant_param);
+                } else if (mp_s3_.req.probe && mp_s3_.tag_match) {
+                    uint8_t prb_coh = cohOnProbe(mp_s3_.coh, mp_s3_.req.probe_param).next_coh;
+                    if (mp_s3_.coh != prb_coh) {
+                        mp_meta_write_valid = true;
+                        mp_meta_write_coh   = prb_coh;
+                    }
+                } else if (mp_s3_.req.isStore && !mp_s3_.req.probe && !mp_s3_.req.miss) {
+                    if (mp_s3_.coh != mp_s3_.new_hit_coh) {
+                        mp_meta_write_valid = true;
+                        mp_meta_write_coh   = mp_s3_.new_hit_coh;
+                    }
+                } else if (mp_s3_.req.isAMO && !mp_s3_.req.probe && !mp_s3_.req.miss && !s3_sc_fail) {
+                    if (mp_s3_.coh != mp_s3_.new_hit_coh) {
+                        mp_meta_write_valid = true;
+                        mp_meta_write_coh   = mp_s3_.new_hit_coh;
+                    }
+                }
+            }
 
             auto buildScCasLine = [&]() {
                 auto line = mp_s3_.merged_line;
@@ -760,8 +818,11 @@ void DCache::evalComb() {
             bool before_refill_merge = (!mshrs_[e].w_grantfirst && q.isFromLoad) ||
                                        (!mp_refill_resp_e && !mshrs_[e].w_refill_resp &&
                                         q.isFromStore && mshrs_[e].alloc_is_store);
-            bool pipe_cancel_e = false;
-            for (int r = 0; r < 4; ++r) {
+            // MissQueue.scala:1728-1734 -> MissQueue.sv:12660-18416:
+            // e.io.miss_req_pipe_reg := DontCare only explicitly zeroes .merge and .alloc,
+            // leaving the r=0 fallback of .cancel wired directly to parallel_pipe_regs_0_cancel.
+            bool pipe_cancel_e = mq_pipe_regs_[0].cancel;
+            for (int r = 1; r < 4; ++r) {
                 if ((mq_pipe_regs_[r].alloc || mq_pipe_regs_[r].merge) && mq_pipe_regs_[r].mshr_id == e) {
                     pipe_cancel_e = mq_pipe_regs_[r].cancel;
                 }
@@ -992,6 +1053,14 @@ void DCache::evalComb() {
             s1.idx   = getIdx(s1.req.vaddr);
             s1.tag_resp = sets_[s1.idx].tags;
             s1.coh_resp = sets_[s1.idx].coh;
+            // AsynchronousMetaArray.scala:73-96: L1CohMetaArray s0_way_wen write-to-read bypass
+            if (mp_meta_write_valid && s1.idx == mp_meta_write_idx) {
+                for (unsigned way = 0; way < NWays; ++way) {
+                    if ((mp_meta_write_way_en >> way) & 1U) {
+                        s1.coh_resp[way] = mp_meta_write_coh;
+                    }
+                }
+            }
             s1.pf_resp  = sets_[s1.idx].pf_src;
         } else {
             lp_s1_next_[w] = {};
@@ -1143,7 +1212,7 @@ void DCache::evalComb() {
         }
     }
 
-    bool mp_s0_tag_ready = !tag_rst && !tag_write_intend;
+    bool mp_s0_tag_ready = !tag_rst && !(mp_s3_fire && mp_s3_.req.miss);
     bool mp_s1_ready = (!mp_s1_.valid || mp_s1_fire) && mp_s0_tag_ready;
     bool probe_pipe_valid = probe_sel_valid_ && !resvset_probe_block_;
     int mq_mp_idx = -1;
@@ -1205,12 +1274,15 @@ void DCache::evalComb() {
             mshrs_next_[mq_mp_idx].s_mainpipe_req = true;
         }
     } else {
-        uint8_t pf_idx = getIdx(io.pf_req_vaddr);
-        io.pf_req_ready = mp_s1_ready && !hasMainPipeSetConflict(pf_idx);
+        uint64_t arb_vaddr = io.pf_req_valid
+            ? io.pf_req_vaddr
+            : (io.store_req_valid ? io.store_req_bits.vaddr : io.amo_req_bits.vaddr);
+        uint8_t s0_idx = getIdx(arb_vaddr);
+        bool s0_can_go = mp_s1_ready && !hasMainPipeSetConflict(s0_idx);
+        io.pf_req_ready = s0_can_go;
         uint8_t st_idx = getIdx(io.store_req_bits.vaddr);
         io.store_req_ready = !io.pf_req_valid && mp_s1_ready && !hasMainPipeSetConflict(st_idx);
-        uint8_t amo_idx = getIdx(io.amo_req_bits.vaddr);
-        io.amo_req_ready = !io.pf_req_valid && !io.store_req_valid && mp_s1_ready && !hasMainPipeSetConflict(amo_idx);
+        io.amo_req_ready = !io.pf_req_valid && !io.store_req_valid && s0_can_go;
 
         if (io.pf_req_valid && io.pf_req_ready) {
             s0_valid          = true;
@@ -1269,6 +1341,14 @@ void DCache::evalComb() {
                               : ((s0_req.probe || s0_req.miss || s0_req.replace) ? 0xFFFFFFFFU : 0U));
         mp_s1_next_.tag_resp  = sets_[idx].tags;
         mp_s1_next_.coh_resp  = sets_[idx].coh;
+        // AsynchronousMetaArray.scala:73-96: L1CohMetaArray s0_way_wen write-to-read bypass
+        if (mp_meta_write_valid && idx == mp_meta_write_idx) {
+            for (unsigned way = 0; way < NWays; ++way) {
+                if ((mp_meta_write_way_en >> way) & 1U) {
+                    mp_s1_next_.coh_resp[way] = mp_meta_write_coh;
+                }
+            }
+        }
         mp_s1_next_.pf_resp   = sets_[idx].pf_src;
     }
 
@@ -1387,9 +1467,48 @@ void DCache::evalComb() {
     std::array<bool, NChannels> ch_a_enq_valid{};
     std::array<DCacheTLA, NChannels> ch_a_enq_bits{};
 
+    const bool cmo_req_fire = (cmo_state_ == 0) && io.cmo_req_valid;
+    cmo_chan_sel_reg_next_ = cmo_req_fire;
+    if (cmo_state_ == 0) {
+        if (cmo_req_fire) {
+            cmo_state_next_       = 1;
+            cmo_req_opcode_next_  = io.cmo_req_opcode & 0x7U;
+            cmo_req_address_next_ = io.cmo_req_address;
+        }
+        cmo_denied_next_  = !cmo_req_fire && cmo_denied_;
+        cmo_corrupt_next_ = !cmo_req_fire && cmo_corrupt_;
+    } else if (cmo_state_ == 3) {
+        if (io.cmo_resp_ready) {
+            cmo_state_next_ = 0;
+        }
+    }
+    cmo_wfi_safe_reg_next_ = cmo_no_pending_ && io.wfiReq;
+    const unsigned cmo_ch = (cmo_chan_sel_reg_ && (((cmo_req_address_ >> 6) & 1ULL) != 0)) ? 1U : 0U;
+    const bool cmo_a_valid = (cmo_state_ == 1) && !io.wfiReq;
+
     for (unsigned ch = 0; ch < NChannels; ++ch) {
         if (!tl_buf_[ch].a.canEnq() || io.wfiReq) continue;
         bool sent = false;
+        if (cmo_a_valid && cmo_ch == ch) {
+            DCacheTLA a{};
+            a.opcode         = (cmo_req_opcode_ == 2U) ? 0xEU
+                               : static_cast<uint8_t>(0xCU | ((cmo_req_opcode_ == 1U) ? 1U : 0U));
+            a.param          = 0;
+            a.size           = 6;
+            a.source         = static_cast<uint8_t>(NMshr + 1U);
+            a.address        = cmo_req_address_ & ((1ULL << 48) - 1ULL);
+            a.user_alias     = 0;
+            a.user_vaddr     = 0;
+            a.user_reqSource = 0;
+            a.user_needHint  = false;
+            a.mask           = 0xFFFFFFFFU;
+            ch_a_enq_valid[ch] = true;
+            ch_a_enq_bits[ch]  = a;
+            cmo_state_next_      = 2;
+            cmo_no_pending_next_ = false;
+            sent = true;
+        }
+        if (!sent)
         for (int p = 0; p < 4; ++p) {
             const auto &pr = mq_pipe_regs_[p];
             if (pr.alloc && !pr.cancel && !pipe_reg_wait_store_merge[p] &&
@@ -1431,7 +1550,9 @@ void DCache::evalComb() {
             me.alloc_is_store  = pr.req.isFromStore;
             me.hasStore        = pr.req.isFromStore;
             me.full_overwrite  = pr.req.isFromStore && pr.req.full_overwrite;
-            me.prefetch        = pr.req.isFromPrefetch;
+            const bool pf_late_en = mq_queries[0].valid && !mq_queries[0].isFromPrefetch &&
+                                    pr.req.isFromPrefetch && (pr.req.addr == mq_queries[0].addr);
+            me.prefetch        = pr.req.isFromPrefetch && !pf_late_en;
             me.access          = false;
             me.secondary_fired = false;
             me.s_acquire       = pipe_acq_fired[p];
@@ -1459,6 +1580,24 @@ void DCache::evalComb() {
                         me.refill_and_store_data[b] = pr.req.store_data[b];
                     }
                 }
+            }
+        }
+    }
+
+    // 1:1 MissQueue.scala:1103-1115 (MissEntry.sv:959-972,1287-1288,1776-1777):
+    // Demand query matching an active prefetch MSHR clears prefetch & sets req.pf_source = L1_HW_PREFETCH_CLEAR (1)
+    for (unsigned e = 0; e < NMshr; ++e) {
+        if (mshrs_[e].valid && mshrs_[e].prefetch) {
+            bool hit_pf = false;
+            for (int i = 0; i < 4; ++i) {
+                if (mq_queries[i].valid && !mq_queries[i].isFromPrefetch &&
+                    (mshrs_[e].req.addr == mq_queries[i].addr)) {
+                    hit_pf = true;
+                }
+            }
+            if (hit_pf) {
+                mshrs_next_[e].prefetch      = false;
+                mshrs_next_[e].req.pf_source = 1U;
             }
         }
     }
@@ -1495,43 +1634,79 @@ void DCache::evalComb() {
     }
 
     for (unsigned ch = 0; ch < NChannels; ++ch) {
-        if (!tl_buf_[ch].c.canEnq()) continue;
+        uint32_t valid_mask = 0;
         for (unsigned e = 0; e < NWbq; ++e) {
             const auto &we = wbq_[e];
             bool busy = (we.state == 1) && (we.remain != 0) && we.s_data_override;
             if (busy && getChannel(we.addr) == ch) {
-                uint8_t beat = (we.remain & 1U) ? 0 : 1;
-                DCacheTLC c{};
-                if (we.voluntary) {
-                    c.opcode = we.hasData ? TLOpcodes::ReleaseData : TLOpcodes::Release;
-                } else {
-                    c.opcode = we.hasData ? TLOpcodes::ProbeAckData : TLOpcodes::ProbeAck;
-                }
-                c.param             = we.param;
-                c.size              = 6;
-                c.source            = static_cast<uint8_t>(ReleaseIdBase + e);
-                c.address           = we.addr;
-                c.user_alias        = getAlias(we.vaddr);
-                c.user_vaddr        = (we.vaddr >> 6) & 0xFFFFFFFFFFFULL;
-                c.echo_blockisdirty = we.dirty;
-                if (we.hasData) {
-                    for (int w = 0; w < 4; ++w) {
-                        c.data[w] = readU64LE(&we.data[beat * 32 + w * 8]);
-                    }
-                }
-                ch_c_enq_valid[ch] = true;
-                ch_c_enq_bits[ch]  = c;
+                valid_mask |= (1U << e);
+            }
+        }
+        uint32_t winner_oh    = valid_mask & (~valid_mask + 1U);
+        bool     beats_left   = wbq_c_beats_left_[ch];
+        uint32_t mux_state_oh = beats_left ? wbq_c_state_oh_[ch] : winner_oh;
+        bool     out_valid    = (valid_mask & mux_state_oh) != 0;
+        bool     out_ready    = tl_buf_[ch].c.canEnq();
 
-                uint8_t new_rem = we.remain & static_cast<uint8_t>(~(1U << beat));
-                wbq_next_[e].remain = new_rem;
-                if (new_rem == 0) {
-                    wbq_next_[e].state = we.voluntary ? 2 : 0;
+        bool winner_has_data = false;
+        if (winner_oh != 0) {
+            unsigned we_idx = static_cast<unsigned>(__builtin_ctz(winner_oh));
+            winner_has_data = wbq_[we_idx].hasData;
+        }
+        if (!beats_left) {
+            wbq_c_state_oh_next_[ch]   = winner_oh;
+            wbq_c_beats_left_next_[ch] = out_ready ? winner_has_data : false;
+        } else {
+            wbq_c_state_oh_next_[ch]   = wbq_c_state_oh_[ch];
+            wbq_c_beats_left_next_[ch] = !(out_ready && out_valid);
+        }
+
+        if (out_valid && out_ready) {
+            unsigned e = static_cast<unsigned>(__builtin_ctz(mux_state_oh));
+            const auto &we = wbq_[e];
+            uint8_t beat = (we.remain & 1U) ? 0 : 1;
+            DCacheTLC c{};
+            if (we.voluntary) {
+                c.opcode = we.hasData ? TLOpcodes::ReleaseData : TLOpcodes::Release;
+            } else {
+                c.opcode = we.hasData ? TLOpcodes::ProbeAckData : TLOpcodes::ProbeAck;
+            }
+            c.param             = we.param;
+            c.size              = 6;
+            c.source            = static_cast<uint8_t>(ReleaseIdBase + e);
+            c.address           = we.addr;
+            c.user_alias        = getAlias(we.vaddr);
+            c.user_vaddr        = (we.vaddr >> 6) & 0xFFFFFFFFFFFULL;
+            c.echo_blockisdirty = we.dirty;
+            if (we.hasData) {
+                for (int w = 0; w < 4; ++w) {
+                    c.data[w] = readU64LE(&we.data[beat * 32 + w * 8]);
                 }
-                break;
+            }
+            ch_c_enq_valid[ch] = true;
+            ch_c_enq_bits[ch]  = c;
+
+            uint8_t new_rem = we.remain & static_cast<uint8_t>(~(1U << beat));
+            wbq_next_[e].remain = new_rem;
+            if (new_rem == 0) {
+                wbq_next_[e].state = we.voluntary ? 2 : 0;
             }
         }
     }
 
+    int cmo_d_ch = -1;
+    for (unsigned ch = 0; ch < NChannels; ++ch) {
+        if (bus_d_valid[ch] && bus_d_bits[ch].opcode == TLOpcodes::CBOAck) {
+            cmo_d_ch = static_cast<int>(ch);
+        }
+    }
+    if (cmo_d_ch >= 0 && cmo_state_ == 2) {
+        bus_d_ready[cmo_d_ch] = true;
+        cmo_state_next_       = 3;
+        cmo_denied_next_      = bus_d_bits[cmo_d_ch].denied;
+        cmo_corrupt_next_     = bus_d_bits[cmo_d_ch].corrupt;
+        cmo_no_pending_next_  = true;
+    }
     for (unsigned ch = 0; ch < NChannels; ++ch) {
         if (!bus_d_valid[ch]) continue;
         const auto &d = bus_d_bits[ch];
@@ -1726,18 +1901,15 @@ void DCache::posedge() {
         uint8_t way     = mp_s3_.way;
         if (mp_s3_.req.miss) {
             sets_[set_idx].tags[way]   = getTag(mp_s3_.req.addr);
-            bool cas_clean = isAmoCasCmd(mp_s3_.req.cmd) && mp_s3_cas_fail_comb_;
-            sets_[set_idx].coh[way]    = cas_clean ? static_cast<uint8_t>(COH_TRUNK)
-                                                   : cohOnGrant(mp_s3_.req.cmd, mp_s3_.grant_param);
+            sets_[set_idx].coh[way]    = cohOnGrant(mp_s3_.req.cmd, mp_s3_.grant_param);
             sets_[set_idx].pf_src[way] = mp_s3_.req.pf_source;
             sets_[set_idx].access[way] = mp_s3_.req.access;
-        } else if (mp_s3_.req.probe && mp_s3_.tag_match) {
+        } else if (!mp_s3_.req.replace && mp_s3_.req.probe && mp_s3_.tag_match) {
             sets_[set_idx].coh[way] = cohOnProbe(mp_s3_.coh, mp_s3_.req.probe_param).next_coh;
-        } else if (mp_s3_.req.isStore && !mp_s3_.req.miss) {
+        } else if (!mp_s3_.req.replace && !mp_s3_.req.probe && mp_s3_.req.isStore && !mp_s3_.req.miss) {
             sets_[set_idx].coh[way] = mp_s3_.new_hit_coh;
-        } else if (mp_s3_.req.isAMO && !mp_s3_sc_fail_comb_ && !mp_s3_cas_fail_comb_) {
-            bool is_lr = (mp_s3_.req.cmd == MemOpCmd::M_XLR);
-            sets_[set_idx].coh[way] = is_lr ? mp_s3_.new_hit_coh : static_cast<uint8_t>(COH_DIRTY);
+        } else if (!mp_s3_.req.replace && !mp_s3_.req.probe && mp_s3_.req.isAMO && !mp_s3_sc_fail_comb_) {
+            sets_[set_idx].coh[way] = mp_s3_.new_hit_coh;
         }
     }
 
@@ -1787,6 +1959,16 @@ void DCache::posedge() {
 
     wbq_              = wbq_next_;
     wbq_req_data_reg_ = wbq_req_data_reg_next_;
+    wbq_c_beats_left_ = wbq_c_beats_left_next_;
+    wbq_c_state_oh_   = wbq_c_state_oh_next_;
+    cmo_state_        = cmo_state_next_;
+    cmo_req_opcode_   = cmo_req_opcode_next_;
+    cmo_req_address_  = cmo_req_address_next_;
+    cmo_denied_       = cmo_denied_next_;
+    cmo_corrupt_      = cmo_corrupt_next_;
+    cmo_no_pending_   = cmo_no_pending_next_;
+    cmo_chan_sel_reg_ = cmo_chan_sel_reg_next_;
+    cmo_wfi_safe_reg_ = cmo_wfi_safe_reg_next_;
     release_valid_reg_ = release_valid_reg_next_;
     release_paddr_reg_ = release_paddr_reg_next_;
 

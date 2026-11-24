@@ -423,11 +423,13 @@ void MemBlock::evalComb() {
         std::array<L1TlbReq, 4> dtlb_ld_reqs{};
         std::array<bool, 4>     dtlb_ld_kills{false, false, false, false};
         for (int w = 0; w < 3; ++w) {
-            dtlb_ld_reqs[w] = load_units->io.tlb_req[w];
+            dtlb_ld_reqs[w]  = load_units->io.tlb_req[w];
+            dtlb_ld_kills[w] = load_units->io.tlb_s2xlate_kill[w];
         }
         dtlb_ld_reqs[3] = stream_tlb_req;
         if (amo_state != 0) {
-            dtlb_ld_reqs[0] = atomics->dtlb_req;
+            dtlb_ld_reqs[0]  = atomics->dtlb_req;
+            dtlb_ld_kills[0] = false;
         }
 
         std::array<L1TlbReq, 2> dtlb_st_reqs = store_units->io.tlb_req;
@@ -521,6 +523,7 @@ void MemBlock::evalComb() {
             lsq->io.ld_viol_query[w].s1_mask      = load_units->io.ld_viol_query[w].s1_mask;
             lsq->io.ld_viol_query[w].s2_kill             = load_units->io.ld_viol_query[w].s2_kill;
             lsq->io.ld_viol_query[w].s2_valid            = load_units->io.ld_viol_query[w].s2_valid;
+            lsq->io.ld_viol_query[w].s2_is_nc            = load_units->io.ld_viol_query[w].s2_is_nc;
             lsq->io.ld_viol_query[w].s2_data_valid       = load_units->io.ld_viol_query[w].s2_data_valid;
             lsq->io.ld_viol_query[w].s3_revoke_last      = load_units->io.ld_viol_query[w].s3_revoke_last;
             lsq->io.ld_viol_query[w].s3_revoke_last_last = load_units->io.ld_viol_query[w].s3_revoke_last_last;
@@ -537,6 +540,10 @@ void MemBlock::evalComb() {
 
         lsq->io.sbuffer_ready      = sbuffer->in_req_ready;
         lsq->io.sbuffer_empty      = sbuffer->sb_empty;
+        lsq->io.cmo_req_ready      = dcache->io.cmo_req_ready;
+        lsq->io.cmo_resp_valid     = dcache->io.cmo_resp_valid;
+        lsq->io.cmo_resp_denied    = dcache->io.cmo_resp_denied;
+        lsq->io.cmo_resp_corrupt   = dcache->io.cmo_resp_corrupt;
         lsq->io.uncacheOutstanding = io.csrCtrl.uncache_write_outstanding_enable;
 
         // MemBlock uncacheState arbiter (MemBlock.scala:1114-1154: s_idle = 0, s_scalar_uncache = 1)
@@ -652,11 +659,15 @@ void MemBlock::evalComb() {
         dcache->io.amo_req_bits.amo_cmp     = atomics->dcache_req.amo_cmp;
         dcache->io.amo_req_bits.amo_cmp_hi  = atomics->dcache_req.amo_cmp_hi;
 
-        dcache->io.pf_req_valid  = (amo_state == 0) && dc_pf_valid;
+        dcache->io.pf_req_valid  = dc_pf_valid;
         dcache->io.pf_req_paddr  = dc_pf_paddr;
         dcache->io.pf_req_vaddr  = dc_pf_vaddr;
         dcache->io.pf_req_source = dc_pf_src;
 
+        dcache->io.cmo_req_valid    = lsq->io.cmo_req_valid;
+        dcache->io.cmo_req_opcode   = lsq->io.cmo_req_opcode;
+        dcache->io.cmo_req_address  = lsq->io.cmo_req_address;
+        dcache->io.cmo_resp_ready   = lsq->io.cmo_resp_ready;
         dcache->io.lqEmpty          = lsq->io.lqEmpty;
         dcache->io.l2_pf_store_only = io.pf_l2_pf_store_only;
         dcache->io.wfiReq           = io.wfiReq;

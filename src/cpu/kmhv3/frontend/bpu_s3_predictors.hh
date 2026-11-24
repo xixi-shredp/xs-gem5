@@ -2629,11 +2629,13 @@ public:
         std::array<OffsetBundle, NumTables> uTgtOff{}, uOldTgtOff{};
 
         bool usedAltPred = t1_meta_q.altProviderValid && provUnconf;
+        uint8_t provUsVal = !t1_meta_q.altDiffers ? t1_meta_q.providerUsefulCnt : (provCorrect ? 1u : 0u);
         if (updateValid && t1_meta_q.providerValid) {
             if (usedAltPred && updateMisPred && t1_meta_q.altProviderBits < NumTables) {
                 size_t ap = t1_meta_q.altProviderBits;
                 uMask[ap]      = true;
                 uUsMask[ap]    = false;
+                uUsCnt[ap]     = provUsVal;
                 uCorr[ap]      = false;
                 uOldCnt[ap]    = t1_meta_q.altProviderCnt;
                 uAlloc[ap]     = false;
@@ -2644,7 +2646,7 @@ public:
                 size_t p = t1_meta_q.providerBits;
                 uMask[p]      = true;
                 uUsMask[p]    = true;
-                uUsCnt[p]     = !t1_meta_q.altDiffers ? t1_meta_q.providerUsefulCnt : (provCorrect ? 1u : 0u);
+                uUsCnt[p]     = provUsVal;
                 uCorr[p]      = provCorrect;
                 uOldCnt[p]    = t1_meta_q.providerCnt;
                 uAlloc[p]     = false;

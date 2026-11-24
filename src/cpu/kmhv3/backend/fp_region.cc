@@ -47,6 +47,7 @@ void FpRegion::reset(bool rst) {
 
     if (rst) {
         fp_ready = false;
+        io_fpIQ0DpReady = true;
         flushCopyValid_reg.reset();
         flushCopyBits_reg.reset();
         for (auto& r : fpOg1_regs) r.reset();
@@ -276,7 +277,10 @@ void FpRegion::evalComb() {
             wb.vecWen = fexOut[i].bits.uop.vecWen;
             wb.v0Wen  = fexOut[i].bits.uop.v0Wen;
             wb.fflags = fexOut[i].bits.fflags & 0x1Fu;
-            wb.wflags = (fexOut[i].bits.fflags != 0) || fexOut[i].bits.uop.fpWen;
+            // ExeUnit.scala:421 & ExeUnitImp_9/10/12.sv: wflags := fu.io.out.bits.ctrl.fpu.wflags (F2v has no fpu ctrl)
+            bool isF2vOut = (i == 0) && f2vFu.io_out.valid && !fmacFus[0].io_out.valid &&
+                            !faluFus[0].io_out.valid && !fcvtFu.io_out.valid && !fcmpFu.io_out.valid;
+            wb.wflags = !isF2vOut && fexOut[i].bits.uop.fpu_wflags;
         }
         io_wbToCtrlFull[i] = wb;
         bool i2fOnFex0 = (i == 0) && io_fromI2FWb.valid && io_fromI2FWb.bits.uop.fpWen;
@@ -323,6 +327,7 @@ void FpRegion::evalComb() {
         const auto& og1 = fpOg1_regs[i].read();
         FpPipePayload nextE0{};
         nextE0.exuIn.uop = og1.uop;
+        if (og1.hasDisp) nextE0.exuIn.uop.fpu_wflags = og1.disp.fpu_wflags;
         nextE0.disp      = og1.disp;
         nextE0.hasDisp   = og1.hasDisp;
         nextE0.fuTypeOH  = og1.fuType;
@@ -370,10 +375,12 @@ void FpRegion::evalComb() {
         io_fpIQOut[i].vecWen = iss.vecWen;
         io_fpIQOut[i].v0Wen  = iss.v0Wen;
 
+        bool fpDpReady = (i == 0) ? io_fpIQ0DpReady : true;
+        bool s0Fire = iss.valid && fpDpReady;
         FpOg1Entry nxtOg1{};
         bool og0LdKill = loadShouldCancel(iss.loadDependency, io_ldCancel);
         bool og0FlKill = iss.valid && flushCopy.valid && robNeedFlush(iss.robIdx, flushCopy.bits);
-        nxtOg1.valid = iss.valid && !og0LdKill && !og0FlKill;
+        nxtOg1.valid = s0Fire && !og0LdKill && !og0FlKill;
         nxtOg1.uop   = iqs_fp[i].io_deqUop[0];
         nxtOg1.disp  = ext.disp;
         nxtOg1.hasDisp = ext.hasDisp;
@@ -426,7 +433,8 @@ void FpRegion::evalComb() {
         iqs_fp[i].io_wakeupFromIQ = iqWakeups;
         iqs_fp[i].io_wakeupFromWB = wbWakeups;
         iqs_fp[i].io_ldCancel = io_ldCancel;
-        iqs_fp[i].io_deqReady[0] = true;
+        bool fpDpReady = (i == 0) ? io_fpIQ0DpReady : true;
+        iqs_fp[i].io_deqReady[0] = fpDpReady;
 
         // I2F E0 wakeup on FEX0 (iq 0) & Uncertain FdivSqrt wakeup on FEX1/2 (iq 1..2)
         iqs_fp[i].io_wakeupFromExu.valid = false;
@@ -444,8 +452,8 @@ void FpRegion::evalComb() {
             iqs_fp[i].io_wakeupFromExu = {true, dw};
         }
 
-        bool og0Fail = iqs_fp[i].io_deqIssue[0].valid &&
-                       loadShouldCancel(iqs_fp[i].io_deqIssue[0].loadDependency, io_ldCancel);
+        // DataPath_1.sv:2360-2380, 6160-6164: og0resp_failed = valid & ~ready_0; og1resp_failed = og1FailedVec2
+        bool og0Fail = iqs_fp[i].io_deqIssue[0].valid && !fpDpReady;
         bool og1Unc = false;
         if (i == 1 || i == 2) {
             size_t dIdx = i - 1;
@@ -455,11 +463,13 @@ void FpRegion::evalComb() {
                            !loadShouldCancel(curOg1.loadDependency, io_ldCancel);
             og1Unc = curOg1.valid && isUnc && (!fdivRdy || lastFdivFire_regs[dIdx].read());
         }
-        bool og1Fail = (fpOg1_regs[i].read().valid &&
-                        loadShouldCancel(fpOg1_regs[i].read().loadDependency, io_ldCancel)) || og1Unc;
+        bool og1Fail = (i == 1 || i == 2) ? og1Unc : (fpOg1_regs[i].read().valid && !fexInReady[i]);
         iqs_fp[i].io_og0Resp[0] = {og0Fail, false, iqs_fp[i].io_deqIssue[0].fuType};
         iqs_fp[i].io_og1Resp[0] = {og1Fail, fpOg1_regs[i].read().valid && !og1Fail, fpOg1_regs[i].read().fuType};
         iqs_fp[i].evalComb();
+        if (i == 1 || i == 2) {
+            fdivFus[i - 1].setWakeupSuccess(iqs_fp[i].io_wakeupFromExu_ready);
+        }
 
         if (io_useDispatchPorts) {
             io_fromDispatch_ready[i * 2 + 0] = iqs_fp[i].io_enq[0].ready;

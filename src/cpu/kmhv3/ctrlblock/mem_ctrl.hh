@@ -570,7 +570,8 @@ public:
             for (size_t w = 0; w < LFSTWidth; ++w) {
                 if (validVec[ssid][w]) ++tblCnt;
             }
-            bool gt1 = (tblCnt + bundleHitCnt) > 1u;
+            uint32_t cntMask = (i < 4u) ? 0x3u : 0x7u;
+            bool gt1 = ((tblCnt + bundleHitCnt) & cntMask) > 1u;
             io_resp[i].bits.strictShouldWait = rq.valid && !rq.bits.isstore && gt1;
         }
 

@@ -704,12 +704,8 @@ void BypassNetwork::evalComb() {
             uint64_t immBJU = extImm + (isJalr ? 0ULL : static_cast<uint64_t>(thisPcOff));
             uint64_t immCsrFence = static_cast<uint64_t>(in.imm);
             toExus[ch].imm64 = ((isCsrFu || isFenFu) && hasCsrOrFence) ? immCsrFence : immBJU;
-        } else if (ch >= 12 && ch <= 13) {
-            int64_t simm12 = static_cast<int64_t>(static_cast<int32_t>((in.imm & 0xFFFu) << 20) >> 20);
-            toExus[ch].imm64 = (in.selImm != 0) ? extImm : static_cast<uint64_t>(simm12);
-        } else if (hasLoadFu) {
-            int64_t simm12 = static_cast<int64_t>(static_cast<int32_t>((in.imm & 0xFFFu) << 20) >> 20);
-            toExus[ch].imm64 = (in.selImm != 0) ? extImm : static_cast<uint64_t>(simm12);
+        } else if ((ch >= 12 && ch <= 13) || hasLoadFu) {
+            toExus[ch].imm64 = static_cast<uint64_t>(in.imm);
         } else {
             toExus[ch].imm64 = extImm;
         }

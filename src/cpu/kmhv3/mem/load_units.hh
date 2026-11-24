@@ -150,11 +150,12 @@ public:
 
         // Store S1 nuke query (from StoreUnit x2 S1)
         struct StaNukeQuery {
-            bool           valid   = false;
-            RobPtr352      robIdx  = {};
-            MultiFlagSqPtr sqIdx   = {};
-            uint64_t       paddr   = 0;
-            uint16_t       mask    = 0;
+            bool           valid     = false;
+            RobPtr352      robIdx    = {};
+            MultiFlagSqPtr sqIdx     = {};
+            uint64_t       paddr     = 0;
+            uint16_t       mask      = 0;
+            bool           matchLine = false;
         };
         std::array<StaNukeQuery, 2> sta_nuke = {};
         std::array<uint8_t, LduCnt> tlb_hint_id   = {};

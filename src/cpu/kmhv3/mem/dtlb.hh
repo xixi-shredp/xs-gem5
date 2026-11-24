@@ -75,12 +75,12 @@ struct PtwSectorRespBundle {
         }
         uint8_t lvl = s1_entry_level;
         if (lvl == 0) {
-            uint8_t low = static_cast<uint8_t>(req_vpn & 0x7u);
-            if (!s1_valididx[low]) return false;
             uint64_t tag = req_vpn >> 3;
             if (s1_entry_n) {
                 return (tag >> 1) == (s1_entry_tag >> 1);
             }
+            uint8_t low = static_cast<uint8_t>(req_vpn & 0x7u);
+            if (!s1_valididx[low]) return false;
             return tag == s1_entry_tag;
         } else {
             uint64_t shift = (lvl == 1) ? 9 : ((lvl == 2) ? 18 : 27);
@@ -342,17 +342,20 @@ public:
             const bool e_hit = (hv != 0);
             const bool p_hit = s1_bypass_hit[i].read();
             const bool hit = e_hit || p_hit;
-            bool miss = (!hit && trans_en);
+            const bool miss_vec = (!hit && trans_en);
+            bool resp_miss = miss_vec;
 
             PtwSectorRespBundle e_sel{};
             if (e_hit) {
+                size_t touch_w = 0;
+                bool first = true;
                 for (size_t w = 0; w < NWays; ++w) {
                     if ((hv >> w) & 1ULL) {
-                        e_sel = ways[w].data;
-                        plru_touches[i] = Valid<size_t>(v, w);
-                        break;
+                        if (first) { e_sel = ways[w].data; first = false; }
+                        touch_w |= w;
                     }
                 }
+                plru_touches[i] = Valid<size_t>(s1_req_fired[i].read(), touch_w);
             }
             const PtwSectorRespBundle sel = p_hit ? s1_bypass_data[i].read() : e_sel;
 
@@ -406,11 +409,13 @@ public:
             }
             r.pbmt = pbmt_res;
 
-            // Permission & Exception Check
-            const bool is_amo = (qreq.cmd & 0x4u) != 0;
-            const bool is_ld = (qreq.cmd == 0);
-            const bool is_st = (qreq.cmd == 1) || is_amo;
-            const bool is_inst = (qreq.cmd == 2);
+            // Permission & Exception Check (MMUBundle.scala:437-450 & TLB.scala:459-461)
+            const bool cmd_is_read  = (qreq.cmd & 0x3u) == 0u;
+            const bool cmd_is_write = (qreq.cmd & 0x3u) == 1u;
+            const bool is_amo  = (qreq.cmd == 0x5u);
+            const bool is_ld   = cmd_is_read && !is_amo;
+            const bool is_st   = cmd_is_write || is_amo;
+            const bool is_inst = (qreq.cmd & 0x3u) == 2u;
 
             const bool prepf = s1_prepf[i].read() && qreq.checkfullva;
             const bool pregpf = s1_pregpf[i].read() && qreq.checkfullva;
@@ -425,11 +430,11 @@ public:
                 r.gpf_ld = pregpf && is_ld;
                 r.gpf_st = pregpf && is_st;
                 r.gpf_instr = pregpf && is_inst;
-                r.af_ld = preaf && (qreq.cmd == 0 || is_amo);
-                r.af_st = preaf && is_st;
+                r.af_ld = preaf && cmd_is_read;
+                r.af_st = preaf && cmd_is_write;
                 r.af_instr = preaf && is_inst;
                 r.gpaddr = (is_inst ? (qreq.fullva & ((1ULL << 51) - 1ULL)) : qreq.fullva) & ((1ULL << 50) - 1ULL);
-                miss = false;
+                resp_miss = false;
             } else if (trans_en && hit) {
                 const bool only_s2 = (s2x == 2);
                 const bool all_s2  = (s2x == 3);
@@ -476,8 +481,8 @@ public:
                 r.gpf_st = ((!g_st_ok) || sel.s2_gpf || g_st_upd) && s2_v && !af && !has_pf && is_st;
                 r.gpf_instr = ((!g_in_ok) || sel.s2_gpf || g_in_upd) && s2_v && !af && !has_pf && is_inst;
 
-                r.af_ld = af && (qreq.cmd == 0 || is_amo);
-                r.af_st = af && is_st;
+                r.af_ld = af && cmd_is_read;
+                r.af_st = af && cmd_is_write;
                 r.af_instr = af && is_inst;
             } else {
                 const bool only_s2 = (s2x == 2);
@@ -488,7 +493,7 @@ public:
                 r.vaNeedExt = true;
             }
 
-            r.miss = miss;
+            r.miss = resp_miss;
             resp_out[i] = r;
 
             // PMP Check Request
@@ -509,7 +514,7 @@ public:
             preq.memidx_is_ld = qreq.memidx_is_ld;
             preq.memidx_is_st = qreq.memidx_is_st;
             preq.memidx_idx = qreq.memidx_idx;
-            if (v && miss) {
+            if (v && miss_vec) {
                 if (ptw_just_back || ptw_already_back) {
                     tlbreplay_out[i] = true;
                 } else {
@@ -544,8 +549,31 @@ public:
             const bool prevm = !virt_in && (sv39 || sv48) && (premode < 3);
             const bool pres2 = virt_in && (sv39vs || sv48vs || sv39x4 || sv48x4) && (premode < 3);
 
+            uint8_t pmm = 0;
+            if (in.cmd == 2 || in.hlvx) {
+                pmm = 0;
+            } else if (premode == 3) {
+                pmm = csr.pmm_mseccfg;
+            } else if (virt_in ? (csr.priv_vmxr || csr.priv_mxr) : csr.priv_mxr) {
+                pmm = 0;
+            } else if (!virt_in && premode == 1) {
+                pmm = csr.pmm_menvcfg;
+            } else if (virt_in && premode == 1) {
+                pmm = csr.pmm_henvcfg;
+            } else if (in.hyperinst && csr.priv_imode == 0) {
+                pmm = csr.pmm_hstatus;
+            } else if (premode == 0) {
+                pmm = csr.pmm_senvcfg;
+            }
+            uint64_t eff_va = in.fullva;
+            if (prevm || (pres2 && csr.vsatp_mode != 0)) {
+                if (pmm == 2U) eff_va = static_cast<uint64_t>(signExt(in.fullva & ((1ULL << 57) - 1ULL), 57));
+                else if (pmm == 3U) eff_va = static_cast<uint64_t>(signExt(in.fullva & ((1ULL << 48) - 1ULL), 48));
+            } else {
+                if (pmm == 2U) eff_va = in.fullva & ((1ULL << 57) - 1ULL);
+                else if (pmm == 3U) eff_va = in.fullva & ((1ULL << 48) - 1ULL);
+            }
             bool prepf = false, pregpf = false, preaf = false;
-            const uint64_t eff_va = in.fullva;
             if (pres2) {
                 if (csr.vsatp_mode == 8) prepf = (static_cast<uint64_t>(signExt(eff_va & ((1ULL << 39) - 1ULL), 39)) != eff_va);
                 else if (csr.vsatp_mode == 9) prepf = (static_cast<uint64_t>(signExt(eff_va & ((1ULL << 48) - 1ULL), 48)) != eff_va);
@@ -576,7 +604,9 @@ public:
             s1_valid[i].write(fire && !in.kill);
             s1_req_fired[i].write(fire);
             s1_no_trans[i].write(in.no_translate);
-            s1_req[i].update(in, fire);
+            L1TlbReq in_eff = in;
+            in_eff.fullva = eff_va;
+            s1_req[i].update(in_eff, fire);
             s1_s2xlate[i].update(s2x_in, fire);
             s1_virt[i].update(csr.priv_virt, fire);
             s1_prepf[i].update(prepf, fire);
@@ -598,23 +628,36 @@ public:
             next_ways[refill_way].data = ptw_resp_bits;
         }
         if (sf.valid) {
+            const uint64_t sf_vpn = (sf.addr >> 12) & 0x3FFFFFFFFFULL;
+            const uint16_t cur_vmid = csr.hgatp_vmid & 0x3FFFu;
             for (size_t w = 0; w < NWays; ++w) {
                 if (!next_ways[w].valid) continue;
                 const auto& d = next_ways[w].data;
+                const uint16_t ent_vmid = (d.s2xlate == 2) ? (d.s2_entry_vmid & 0x3FFFu) : (d.s1_entry_vmid & 0x3FFFu);
                 if (sf.hg) {
-                    if (d.s2xlate != 0) {
-                        bool vmid_hit = sf.rs2 || (d.s2_entry_vmid == (sf.id & 0x3FFFu));
-                        if (vmid_hit) next_ways[w].valid = false;
+                    if (d.s2xlate != 0 && (sf.rs2 || ent_vmid == (sf.id & 0x3FFFu))) {
+                        next_ways[w].valid = false;
                     }
                 } else if (sf.hv) {
-                    if (d.s2xlate != 0) next_ways[w].valid = false;
+                    if (d.s2xlate != 0 && ent_vmid == cur_vmid &&
+                        (sf.rs2 || (!d.s1_entry_perm_g && d.s1_entry_asid == sf.id))) {
+                        next_ways[w].valid = false;
+                    }
                 } else {
-                    if (d.s2xlate == 0) {
-                        bool vpn_hit = sf.rs1 || d.hit((sf.addr >> 12) & 0x3FFFFFFFFFULL, sf.id, sf.id, 0, true);
-                        bool asid_hit = sf.rs2 || (!d.s1_entry_perm_g && d.s1_entry_asid == sf.id);
-                        if (sf.rs1 && sf.rs2) next_ways[w].valid = false;
-                        else if (!sf.rs1 && sf.rs2) { if (vpn_hit && !d.s1_entry_perm_g) next_ways[w].valid = false; }
-                        else if (vpn_hit && asid_hit) next_ways[w].valid = false;
+                    if (sf.rs1 || csr.priv_virt) {
+                        bool domain_match = (!csr.priv_virt && d.s2xlate == 0) ||
+                                            (csr.priv_virt && d.s2xlate != 0 && ent_vmid == cur_vmid);
+                        if (domain_match && (sf.rs2 || (!d.s1_entry_perm_g && d.s1_entry_asid == sf.id))) {
+                            next_ways[w].valid = false;
+                        }
+                    } else if (d.s2xlate == 0) {
+                        if (sf.rs2) {
+                            if (d.hit(sf_vpn, sf.id, sf.id, cur_vmid, true)) next_ways[w].valid = false;
+                        } else {
+                            if (!d.s1_entry_perm_g && d.hit(sf_vpn, sf.id, sf.id, cur_vmid, false)) {
+                                next_ways[w].valid = false;
+                            }
+                        }
                     }
                 }
             }

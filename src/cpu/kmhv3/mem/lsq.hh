@@ -426,6 +426,7 @@ struct StoreAddrInBundle {
     bool           miss          = false; // S1 !feedBackHit
     bool           hasException  = false;
     uint32_t       exceptionVec  = 0;
+    bool           wlineflag     = false;
     bool           isUnalign     = false;
     bool           cross16Byte   = false;
     bool           isLastRequest = true;
@@ -515,6 +516,7 @@ struct MmioStoreWbBundle {
     bool           isNCIO   = false;
     bool           isRVC    = false;
     bool           nderr    = false;
+    bool           hwerr    = false;
 };
 
 // ============================================================================
@@ -632,6 +634,18 @@ public:
         bool                           force_write = false;
         bool                           physicalStoreQueueFull = false;
 
+        // CMO (Zicbom) interface to DCache (LSQWrapper.scala:219-220)
+        bool     cmo_req_valid    = false;
+        bool     cmo_req_ready    = false;
+        uint8_t  cmo_req_opcode   = 0;
+        uint64_t cmo_req_address  = 0;
+        bool     cmo_resp_valid   = false;
+        bool     cmo_resp_ready   = false;
+        bool     cmo_resp_denied  = false;
+        bool     cmo_resp_corrupt = false;
+        bool     cmo_inval_event_valid = false;
+        uint64_t cmo_inval_event_paddr = 0;
+
         // Uncache bus interface (to MemBlock uncacheState arbiter / UncacheSubsystem)
         bool             uncache_req_valid = false;
         bool             uncache_req_ready = false;
@@ -721,6 +735,7 @@ private:
     std::array<RarEntry, LoadQueueRARSize> rar_{}, rar_next_{};
     MemFreeList<LoadQueueRARSize, 3, 4, false> rar_freelist_{};
     bool     rar_rel_d1_valid_ = false, rar_rel_d1_valid_next_ = false;
+    bool     rar_rel_d2_valid_ = false, rar_rel_d2_valid_next_ = false;
     uint64_t rar_rel_d1_paddr_ = 0,     rar_rel_d1_paddr_next_ = 0;
     std::array<bool, LoadQueueRARSize> rar_rel_set_mask_{}, rar_rel_set_mask_next_{};
 
@@ -915,6 +930,8 @@ private:
         bool      nc            = false;
         bool      memBackTypeMM = true;
         bool      cross16Byte   = false;
+        bool      isCbo         = false;
+        uint8_t   cboType       = 0; // 0=clean, 1=flush, 2=inval, 3=zero
         RobPtr352 robIdx        = {};
         uint8_t   size          = 0;
         bool      isRVC         = false;
@@ -960,9 +977,12 @@ private:
     bool    psq_sqDeq_v_reg_ = false, psq_sqDeq_v_next_ = false;
     uint8_t psq_sqDeq_b_reg_ = 0,     psq_sqDeq_b_next_ = 0;
 
-    // Store MMIO state machine in PhysicalStoreQueue DeqModule
-    uint8_t  st_unc_state_ = 0, st_unc_state_next_ = 0; // 0=idle, 1=sendReq, 2=waitResp, 3=writeback
+    // Store MMIO & CBO state machines in PhysicalStoreQueue DeqModule (NewStoreQueue.scala:912-1080)
+    uint8_t  st_unc_state_ = 0, st_unc_state_next_ = 0; // 0=idle, 1=sendReq, 2=waitResp, 3=writeback, 4=waitReqAck
     bool     st_unc_nderr_ = false, st_unc_nderr_next_ = false;
+    uint8_t  cbo_state_    = 0, cbo_state_next_    = 0; // 0=idle, 1=writeZero, 2=flushSb, 3=sendReq, 4=waitResp, 5=writeback
+    bool     st_has_hw_err_ = false, st_has_hw_err_next_ = false;
+    bool     st_has_af_     = false, st_has_af_next_     = false;
 
     // ForwardModule S0 -> S1 -> S2 registers (3 load pipes)
     struct SqFwdS1 {

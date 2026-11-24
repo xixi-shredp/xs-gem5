@@ -688,9 +688,10 @@ void ITLB::evalRespPhase(const TlbCsrState& delayed_tlb_csr,
     bool need_gpa_vpn_hit = (need_gpa_vpn_q == req_vpn);
     bool is_only_s2 = (req_out_s2xlate == kOnlyStage2);
 
-    bool miss = pre_excp ? false : (
-                (!hit && port_translate_enable) ||
-                (out_gpf && !p_hit_q && !(resp_gpa_refill_q && need_gpa_vpn_hit) && !is_only_s2 && !req_out_q.isPrefetch));
+    bool has_gpf_hit = hit && out_gpf;
+    cur_miss_vec = (!hit && port_translate_enable) ||
+                   (has_gpf_hit && !p_hit_q && !(resp_gpa_refill_q && need_gpa_vpn_hit) && !is_only_s2 && !req_out_q.isPrefetch);
+    bool miss = pre_excp ? false : cur_miss_vec;
 
     uint64_t vaddr_sext48 = signExt64(req_out_q.vaddr, FrontendParams::VAddrBits) & maskBits(FrontendParams::PAddrBits);
     uint64_t not_trans_paddr = use_req_s1_paddr_q ? (req_out_q.pmp_addr & maskBits(48)) : vaddr_sext48;
@@ -805,7 +806,7 @@ void ITLB::evalReqPhase(const ItlbReqBundle& req,
     bool need_gpa_vpn_hit = (need_gpa_vpn_q == req_out_vpn);
 
     bool tlb_to_flt_req_valid = false;
-    if (req_out_v_q && cur_itlb_resp.miss) {
+    if (req_out_v_q && cur_miss_vec) {
         if (!(ptw_just_back || ptw_already_back) && !(need_gpa_q && !need_gpa_vpn_hit && !resp_gpa_refill_q)) {
             tlb_to_flt_req_valid = true;
         }

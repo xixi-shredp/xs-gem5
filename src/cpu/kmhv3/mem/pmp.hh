@@ -881,29 +881,29 @@ public:
         return plru_detail::getValidReplaceWay(state_reg.read(), NWays, rev.data());
     }
 
+    static constexpr size_t WayBitsMask = (size_t{1} << plru_detail::ceilLog2(NWays)) - 1;
+
     template <size_t NumPorts>
     void evalCombAccess(const std::array<Valid<size_t>, NumPorts>& touches) {
         uint64_t s = state_reg.read();
         for (size_t i = 0; i < NumPorts; ++i) {
-            if (touches[i].valid && touches[i].bits < NWays) {
-                s = plru_detail::getNextState(s, touches[i].bits, NWays);
+            if (touches[i].valid) {
+                s = plru_detail::getNextState(s, touches[i].bits & WayBitsMask, NWays);
             }
         }
         state_reg.write(s);
     }
 
     void access(size_t touch_way) {
-        if (touch_way < NWays) {
-            uint64_t nxt = plru_detail::getNextState(state_reg.read(), touch_way, NWays);
-            state_reg.write(nxt);
-            state_reg.posedge();
-        }
+        uint64_t nxt = plru_detail::getNextState(state_reg.read(), touch_way & WayBitsMask, NWays);
+        state_reg.write(nxt);
+        state_reg.posedge();
     }
 
     void evalCombSingle(bool valid, size_t touch_way) {
         uint64_t s = state_reg.read();
-        if (valid && touch_way < NWays) {
-            s = plru_detail::getNextState(s, touch_way, NWays);
+        if (valid) {
+            s = plru_detail::getNextState(s, touch_way & WayBitsMask, NWays);
         }
         state_reg.write(s);
     }
@@ -1060,47 +1060,77 @@ public:
 private:
     std::array<PMPEntry, NumPMPReal> next_pmp{};
     std::array<PMPEntry, NumPMAReal> next_pma{};
+    // 1:1 utility/RegMap.scala:50-56 MaskedRegMap 1-cycle staging (wen_reg + waddr_reg + wdata_reg)
+    bool wen_reg = false;
+    bool next_wen_reg = false;
+    uint16_t waddr_reg = 0;
+    uint16_t next_waddr_reg = 0;
+    uint64_t wdata_reg = 0;
+    uint64_t next_wdata_reg = 0;
+
+    static void applyEntryWrite(std::array<PMPEntry, 32>& cur,
+                                std::array<PMPEntry, 32>& nxt,
+                                uint16_t cfg_base, uint16_t addr_base,
+                                bool allow_c_atomic,
+                                uint16_t waddr, uint64_t wdata) noexcept {
+        if (waddr >= cfg_base && waddr <= cfg_base + 6 && ((waddr - cfg_base) & 1u) == 0) {
+            size_t base = ((waddr - cfg_base) / 2) * 8;
+            for (size_t i = 0; i < 8 && (base + i) < 32; ++i) {
+                if (!cur[base + i].cfg.l) {
+                    uint8_t b = static_cast<uint8_t>((wdata >> (i * 8)) & 0xFFu);
+                    PMPCfgEntry c{};
+                    c.l = ((b >> 7) & 1u) != 0;
+                    c.c = allow_c_atomic ? (((b >> 6) & 1u) != 0) : false;
+                    c.atomic = allow_c_atomic ? (((b >> 5) & 1u) != 0) : false;
+                    uint8_t raw_a = (b >> 3) & 0x3u;
+                    c.a = static_cast<uint8_t>(((raw_a & 2u) | ((raw_a != 0) ? 1u : 0u)));
+                    c.x = ((b >> 2) & 1u) != 0;
+                    c.r = (b & 1u) != 0;
+                    c.w = (((b >> 1) & 1u) != 0) && c.r;
+                    nxt[base + i].cfg = c;
+                    if (c.a >= 2) {
+                        nxt[base + i].mask = PMPEntry::computeMatchMask(c.a, cur[base + i].addr);
+                    }
+                }
+            }
+        } else if (waddr >= addr_base && waddr < addr_base + 32) {
+            size_t idx = waddr - addr_base;
+            bool next_tor_locked = (idx + 1 < 32) && cur[idx + 1].cfg.l && (cur[idx + 1].cfg.a == 1);
+            if (!cur[idx].cfg.l && !next_tor_locked) {
+                uint64_t pa = wdata & 0x3FFFFFFFFFFFULL;
+                nxt[idx].addr = pa;
+                nxt[idx].mask = PMPEntry::computeMatchMask(cur[idx].cfg.a, pa);
+            }
+        }
+    }
 
     void initDefaultPMA() noexcept {
         for (auto& e : pmp) e = PMPEntry{};
         for (auto& e : pma) e = PMPEntry{};
 
-        // Exact reverse initialization of SoC.scala PMAConfigs (14 entries -> indices 0..13):
-        // Index 0: PMAConfigEntry(0)
-        // Index 1: 0x10000000, a=1, r=1, w=1
-        // Index 2: 0x20000000, a=1, r=1, w=1, x=1 (Flash [0x10000000, 0x20000000))
-        // Index 3: 0x30010000, a=1, r=1, w=1
-        // Index 4: 0x30050000, a=1, r=1, w=1
-        // Index 5: 0x38020000, a=1, r=1, w=1
-        // Index 6: 0x38021000, a=1, r=1, w=1, x=1
-        // Index 7: 0x38022000, a=1, r=1, w=1
-        // Index 8: 0x39000000, a=1, r=1, w=1
-        // Index 9: 0x39002000, a=1, r=1, w=1
-        // Index 10: 0x3A000000, a=1 (no rwx)
-        // Index 11: 0x80000000, a=1, r=1, w=1
-        // Index 12: 0x80000000000, a=1, c=1, atomic=1, r=1, w=1, x=1 (Main Memory [0x80000000, 0x80000000000))
-        // Index 13: 0x0, range=0x1000000000000, a=3 (NAPOT catch-all uncached no-perm)
+        // Exact PMP.sv:1388-1423 & PMAEntryHandleModule.sv:381-415 reset initialization:
+        // Free software-overridable PMA slots at 0..17, hardware default PMAConfigs at 18..31!
         auto setTor = [&](size_t idx, uint64_t bound_addr, bool c, bool atomic, bool x, bool w, bool r) {
             pma[idx].cfg = PMPCfgEntry{false, c, atomic, 1, x, w, r};
             pma[idx].addr = bound_addr >> 2;
             pma[idx].mask = 0xFFFULL;
         };
-        pma[0] = PMPEntry{};
-        setTor(1,  0x10000000ULL,    false, false, false, true,  true);
-        setTor(2,  0x20000000ULL,    false, false, true,  true,  true);
-        setTor(3,  0x30010000ULL,    false, false, false, true,  true);
-        setTor(4,  0x30050000ULL,    false, false, false, true,  true);
-        setTor(5,  0x38020000ULL,    false, false, false, true,  true);
-        setTor(6,  0x38021000ULL,    false, false, true,  true,  true);
-        setTor(7,  0x38022000ULL,    false, false, false, true,  true);
-        setTor(8,  0x39000000ULL,    false, false, false, true,  true);
-        setTor(9,  0x39002000ULL,    false, false, false, true,  true);
-        setTor(10, 0x3A000000ULL,    false, false, false, false, false);
-        setTor(11, 0x80000000ULL,    false, false, false, true,  true);
-        setTor(12, 0x80000000000ULL, true,  true,  true,  true,  true);
-        pma[13].cfg = PMPCfgEntry{false, false, false, 3, false, false, false};
-        pma[13].addr = ((0x1000000000000ULL >> 1) - 1ULL) >> 2;
-        pma[13].mask = 0xFFFFFFFFFFFFULL;
+        pma[18] = PMPEntry{};
+        setTor(19, 0x10000000ULL,    false, false, false, true,  true);
+        setTor(20, 0x20000000ULL,    false, false, true,  true,  true);
+        setTor(21, 0x30010000ULL,    false, false, false, true,  true);
+        setTor(22, 0x30050000ULL,    false, false, false, true,  true);
+        setTor(23, 0x38020000ULL,    false, false, false, true,  true);
+        setTor(24, 0x38021000ULL,    false, false, true,  true,  true);
+        setTor(25, 0x38022000ULL,    false, false, false, true,  true);
+        setTor(26, 0x39000000ULL,    false, false, false, true,  true);
+        setTor(27, 0x39002000ULL,    false, false, false, true,  true);
+        setTor(28, 0x3A000000ULL,    false, false, false, false, false);
+        setTor(29, 0x80000000ULL,    false, false, false, true,  true);
+        setTor(30, 0x80000000000ULL, true,  true,  true,  true,  true);
+        pma[31].cfg = PMPCfgEntry{false, false, false, 3, false, false, false};
+        pma[31].addr = ((0x1000000000000ULL >> 1) - 1ULL) >> 2;
+        pma[31].mask = 0xFFFFFFFFFFFFULL;
     }
 
 public:
@@ -1110,44 +1140,21 @@ public:
         initDefaultPMA();
         next_pmp = pmp;
         next_pma = pma;
+        wen_reg = next_wen_reg = false;
+        waddr_reg = next_waddr_reg = 0;
+        wdata_reg = next_wdata_reg = 0;
     }
 
     void evalComb(bool csr_w_valid, uint16_t csr_w_addr, uint64_t csr_w_data) {
         next_pmp = pmp;
         next_pma = pma;
-        if (!csr_w_valid) return;
-
-        // pmpcfg0, pmpcfg2, pmpcfg4, pmpcfg6 (0x3A0, 0x3A2, 0x3A4, 0x3A6)
-        if (csr_w_addr >= 0x3A0 && csr_w_addr <= 0x3A6 && (csr_w_addr & 1u) == 0) {
-            size_t base = ((csr_w_addr - 0x3A0) / 2) * 8;
-            for (size_t i = 0; i < 8 && (base + i) < NumPMPReal; ++i) {
-                if (!pmp[base + i].cfg.l) {
-                    uint8_t b = static_cast<uint8_t>((csr_w_data >> (i * 8)) & 0xFFu);
-                    PMPCfgEntry c{};
-                    c.l = ((b >> 7) & 1u) != 0;
-                    c.c = ((b >> 6) & 1u) != 0;
-                    c.atomic = ((b >> 5) & 1u) != 0;
-                    uint8_t raw_a = (b >> 3) & 0x3u;
-                    // CoarserGrain: a := Cat(raw_a[1], raw_a.orR)
-                    c.a = static_cast<uint8_t>(((raw_a & 2u) | ((raw_a != 0) ? 1u : 0u)));
-                    c.x = ((b >> 2) & 1u) != 0;
-                    c.r = (b & 1u) != 0;
-                    c.w = (((b >> 1) & 1u) != 0) && c.r;
-                    next_pmp[base + i].cfg = c;
-                    if (c.a >= 2) {
-                        next_pmp[base + i].mask = PMPEntry::computeMatchMask(c.a, pmp[base + i].addr);
-                    }
-                }
-            }
-        } else if (csr_w_addr >= 0x3B0 && csr_w_addr < 0x3B0 + NumPMPReal) {
-            size_t idx = csr_w_addr - 0x3B0;
-            bool next_tor_locked = (idx + 1 < NumPMPReal) && pmp[idx + 1].cfg.l && (pmp[idx + 1].cfg.a == 1);
-            if (!pmp[idx].cfg.l && !next_tor_locked) {
-                uint64_t pa = csr_w_data & 0x3FFFFFFFFFFFULL;
-                next_pmp[idx].addr = pa;
-                next_pmp[idx].mask = PMPEntry::computeMatchMask(pmp[idx].cfg.a, pa);
-            }
+        if (wen_reg) {
+            applyEntryWrite(pmp, next_pmp, 0x3A0u, 0x3B0u, false, waddr_reg, wdata_reg);
+            applyEntryWrite(pma, next_pma, 0x7C0u, 0x7C8u, true,  waddr_reg, wdata_reg);
         }
+        next_wen_reg   = csr_w_valid;
+        next_waddr_reg = csr_w_valid ? csr_w_addr : waddr_reg;
+        next_wdata_reg = csr_w_valid ? csr_w_data : wdata_reg;
     }
 
     void posedge(bool in_reset = false) {
@@ -1155,6 +1162,9 @@ public:
         else {
             pmp = next_pmp;
             pma = next_pma;
+            wen_reg   = next_wen_reg;
+            waddr_reg = next_waddr_reg;
+            wdata_reg = next_wdata_reg;
         }
     }
 
@@ -1191,19 +1201,20 @@ public:
             prev_pma = e;
         }
 
-        // TlbCmd: 0=read, 1=write, 2=exec, 4..=atomics (bit 2 is atomic)
-        const bool is_amo  = (cmd & 0x4u) != 0;
-        const bool is_read = (cmd == 0) || is_amo;
-        const bool is_wr   = (cmd == 1) || is_amo;
-        const bool is_exec = (cmd == 2);
+        // TlbCmd (MMUBundle.scala:437-450, PMP.scala:405-408, PMA.scala:213-216):
+        // read=0, write=1, exec=2, atom_read(lr)=4, atom_write(sc/amo)=5
+        const bool is_amo  = (cmd == 0x5u);
+        const bool is_read = ((cmd & 0x3u) == 0u);
+        const bool is_wr   = ((cmd & 0x3u) == 1u);
+        const bool is_exec = ((cmd & 0x3u) == 2u);
 
         PMPRespBundle out{};
         bool pmp_ld_fault = is_read && !is_amo && !pmp_res.r;
-        bool pmp_st_fault = is_wr && !pmp_res.w;
+        bool pmp_st_fault = (is_wr || is_amo) && !pmp_res.w;
         bool pmp_in_fault = is_exec && !pmp_res.x;
 
-        bool pma_ld_fault = (is_read && !is_amo && !pma_res.r) || (is_amo && !(pma_res.atomic && pma_res.r));
-        bool pma_st_fault = (is_wr && !is_amo && !pma_res.w) || (is_amo && !(pma_res.atomic && pma_res.w));
+        bool pma_ld_fault = is_read && !pma_res.r;
+        bool pma_st_fault = is_amo ? !(pma_res.atomic && pma_res.w) : (is_wr && !pma_res.w);
         bool pma_in_fault = is_exec && !pma_res.x;
 
         out.ld     = pmp_ld_fault || pma_ld_fault;

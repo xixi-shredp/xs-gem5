@@ -186,6 +186,17 @@ void Backend::evalComb() {
 
     vec_region->preEvalCrossWb();
 
+    {
+        const auto& alu2Deq = int_region->getAluBjuIQ(2)->io_deqIssue[0];
+        const auto& alu3Deq = int_region->getAluExuIQ(0)->io_deqIssue[0];
+        const auto& fex0Deq = fp_region->getFpIQ(0)->io_deqIssue[0];
+        fp_region->io_fpIQ0DpReady = dp->evalFp0WbNotBlock(
+            alu2Deq.valid && alu2Deq.fpWen,
+            alu3Deq.valid && alu3Deq.rfWen,
+            fex0Deq.valid && fex0Deq.rfWen,
+            fex0Deq.valid && fex0Deq.fpWen,
+            fex0Deq.valid && fex0Deq.v0Wen);
+    }
     fp_region->io_fromVfFpWb = vec_region->io_toFpWb;
     fp_region->evalComb();
 

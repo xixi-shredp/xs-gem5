@@ -610,6 +610,9 @@ struct BackendCsrToDecodeOut {
     bool illegalInst_wfi = false;
     bool illegalInst_wrs_nto = false;
     bool illegalInst_frm = false;
+    bool illegalInst_cboZ = false;
+    bool illegalInst_cboCF = false;
+    bool illegalInst_cboI = false;
     bool virtualInst_sfenceVMA = false;
     bool virtualInst_sfencePart = false;
     bool virtualInst_hfence = false;
@@ -699,6 +702,21 @@ struct BackendDifftestCSRState {
     uint64_t mnscratch = 0;
     std::array<uint64_t, 4> pmpcfg{};
     std::array<uint64_t, 16> pmpaddr{};
+    uint64_t htval = 0;
+    uint64_t vstval = 0;
+    bool archEventValid = false;
+    bool archIsInterrupt = false;
+    uint64_t archCauseNo = 0;
+    bool archIrToHS = false;
+    bool archIrToVS = false;
+    bool platformIRPMeip = false;
+    bool platformIRPMtip = false;
+    bool platformIRPMsip = false;
+    bool platformIRPSeip = false;
+    bool platformIRPStip = false;
+    bool platformIRPVseip = false;
+    bool platformIRPVstip = false;
+    bool localCounterOverflowInterruptReq = false;
 };
 
 } // namespace gem5::kmhv3

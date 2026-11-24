@@ -697,7 +697,7 @@ private:
             for (size_t k = 0; k < 8; ++k) {
                 sec.s1_pteidx[k] = (k == (vpn & 0x7u)) ? 1 : 0;
                 if (is_sp) {
-                    sec.s1_ppn_low[k] = static_cast<uint8_t>(k);
+                    sec.s1_ppn_low[k] = static_cast<uint8_t>(full_ppn & 0x7u);
                     sec.s1_valididx[k] = (k == (vpn & 0x7u) || !not_merge) ? 1 : 0;
                 } else {
                     const auto kp = PTW::PteDecoded::fromUInt64(ptes[k]);

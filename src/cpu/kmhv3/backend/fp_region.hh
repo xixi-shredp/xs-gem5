@@ -44,6 +44,9 @@ public:
 private:
     bool in_reset = true;
     bool fp_ready = true;
+public:
+    bool io_fpIQ0DpReady = true; // DataPath_1.sv:2253 io_fromFpIQ_0_0_ready_0
+private:
 
     std::array<FpIQ, 4> iqs_fp{};
     FpPregFile fpRegFile{};

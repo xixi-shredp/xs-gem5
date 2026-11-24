@@ -213,7 +213,7 @@ void Rename::reset(bool rst) {
 void Rename::evalPreLsq() {
     // Evaluate FreeList current outputs (io_canAllocate depends only on registers!)
     for (size_t i = 0; i < RenameWidth; ++i) {
-        bool isMv = io_in_bits[i].isMove;
+        bool isMv = (io_in_bits[i].exceptionVec == 0) && io_in_bits[i].isMove;
         intFreeList.io_allocateReq[i] = io_in_valid[i] && io_in_bits[i].rfWen && !isMv;
         fpFreeList.io_allocateReq[i] = io_in_valid[i] && io_in_bits[i].fpWen;
         vecFreeList.io_allocateReq[i] = io_in_valid[i] && io_in_bits[i].vecWen;
@@ -251,7 +251,7 @@ void Rename::evalPostLsq() {
 
     // 1. Evaluate FreeList allocation outputs
     for (size_t i = 0; i < RenameWidth; ++i) {
-        bool isMv = io_in_bits[i].isMove;
+        bool isMv = (io_in_bits[i].exceptionVec == 0) && io_in_bits[i].isMove;
         intFreeList.io_allocateReq[i] = io_in_valid[i] && io_in_bits[i].rfWen && !isMv;
         fpFreeList.io_allocateReq[i] = io_in_valid[i] && io_in_bits[i].fpWen;
         vecFreeList.io_allocateReq[i] = io_in_valid[i] && io_in_bits[i].vecWen;
@@ -394,7 +394,7 @@ void Rename::evalPostLsq() {
     uint8_t fusionValidMask = 0;
     uint8_t lastFtqMask = 0;
     for (size_t i = 0; i < RenameWidth; ++i) {
-        isMove[i] = io_in_bits[i].isMove;
+        isMove[i] = (io_in_bits[i].exceptionVec == 0) && io_in_bits[i].isMove;
         if (isMove[i]) isMoveMask |= static_cast<uint8_t>(1u << i);
         if (fusionValidVec[i]) fusionValidMask |= static_cast<uint8_t>(1u << i);
         if (io_in_bits[i].isLastInFtqEntry) lastFtqMask |= static_cast<uint8_t>(1u << i);
@@ -437,7 +437,7 @@ void Rename::evalPostLsq() {
         u.vpu = in.vpu;
         u.vlsInstr = in.vlsInstr;
         u.wfflags = in.wfflags;
-        u.isMove = in.isMove;
+        u.isMove = isMove[i];
         u.uopIdx = in.uopIdx;
         u.isVset = in.isVset;
         u.firstUop = in.firstUop;
@@ -569,8 +569,6 @@ void Rename::evalPostLsq() {
         if (!needRobFlags[i]) {
             uops[i].crossFtqCommit = uops[i + 1].crossFtqCommit;
             uops[i].crossFtq = uops[i + 1].crossFtq;
-            uops[i].ftqLastOffset = uops[i + 1].ftqLastOffset;
-            uops[i].lastIsRVC = uops[i + 1].lastIsRVC;
             uops[i].commitType = uops[i + 1].commitType;
             uops[i].traceBlockInPipe.ilastsize = uops[i + 1].traceBlockInPipe.ilastsize;
             uops[i].traceBlockInPipe.itype = uops[i + 1].traceBlockInPipe.itype;

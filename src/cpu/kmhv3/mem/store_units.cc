@@ -126,7 +126,8 @@ void StoreUnits::evalComb() {
         io.stout[0].toRob_valid  = true;
         io.stout[0].robIdx       = latch_out_bits.robIdx;
         io.stout[0].sqIdx        = latch_out_bits.sqIdx;
-        io.stout[0].exceptionVec = latch_out_bits.nderr ? (1U << ExcpIdx::storeAccessFault) : 0U;
+        io.stout[0].exceptionVec = (latch_out_bits.nderr ? (1U << ExcpIdx::storeAccessFault) : 0U) |
+                                   (latch_out_bits.hwerr ? (1U << ExcpIdx::hardwareError) : 0U);
         io.stout[0].isMMIO       = latch_out_bits.isMMIO;
         io.stout[0].isNCIO       = latch_out_bits.isNCIO;
         io.stout[0].isRVC        = latch_out_bits.isRVC;
@@ -341,15 +342,15 @@ void StoreUnits::evalComb() {
             io.updateLFST[i].storeSetHit = n2.storeSetHit;
         }
 
-        if (tlb_hit) {
-            io.staNuke[i].valid  = true;
-            io.staNuke[i].robIdx = n2.robIdx;
-            io.staNuke[i].sqIdx  = n2.sqIdx;
-            io.staNuke[i].paddr  = n2.paddr;
-            io.staNuke[i].mask   = n2.mask;
-        }
-
         const bool is_cbo = !n2.isVector && LSUOp::isCboAll(n2.fuOpType);
+        if (tlb_hit) {
+            io.staNuke[i].valid     = true;
+            io.staNuke[i].robIdx    = n2.robIdx;
+            io.staNuke[i].sqIdx     = n2.sqIdx;
+            io.staNuke[i].paddr     = n2.paddr;
+            io.staNuke[i].mask      = n2.mask;
+            io.staNuke[i].matchLine = is_cbo;
+        }
         io.toSqAddr[i].valid         = true;
         io.toSqAddr[i].isVec         = n2.isVector;
         io.toSqAddr[i].robIdx        = n2.robIdx;
@@ -367,6 +368,7 @@ void StoreUnits::evalComb() {
         io.toSqAddr[i].miss          = !feedback_hit;
         io.toSqAddr[i].hasException  = n2.hasException;
         io.toSqAddr[i].exceptionVec  = n2.exceptionVec;
+        io.toSqAddr[i].wlineflag     = is_cbo;
         io.toSqAddr[i].isUnalign     = !n2.align;
         io.toSqAddr[i].cross16Byte   = n2.unalignHead || n2.unalignTail;
         io.toSqAddr[i].isLastRequest = !n2.unalignHead;
@@ -399,6 +401,8 @@ void StoreUnits::evalComb() {
             io.tlb_req[i].cmd         = MemOpCmd::M_XWR;
             io.tlb_req[i].hyperinst   = LSUOp::isHsv(tail_inject_item[i].fuOpType);
             io.tlb_req[i].robIdx      = tail_inject_item[i].robIdx;
+            io.tlb_req[i].memidx_is_st = true;
+            io.tlb_req[i].memidx_idx   = tail_inject_item[i].sqIdx.value;
             if (s0.valid) s1_next_[i] = s0;
             continue;
         }
@@ -412,6 +416,8 @@ void StoreUnits::evalComb() {
             io.tlb_req[i].cmd         = MemOpCmd::M_XWR;
             io.tlb_req[i].hyperinst   = false;
             io.tlb_req[i].robIdx      = vin.robIdx;
+            io.tlb_req[i].memidx_is_st = true;
+            io.tlb_req[i].memidx_idx   = vin.sqIdx.value;
 
             if (robNeedFlush(vin.robIdx, redir)) continue;
 
@@ -457,15 +463,18 @@ void StoreUnits::evalComb() {
 
         uint64_t va = in.src0 + static_cast<uint64_t>((static_cast<int64_t>(in.imm << 52)) >> 52);
         uint8_t  sz = staSize(in.fuOpType);
-        bool is_cbo = LSUOp::isCboAll(in.fuOpType);
+        bool is_cbo    = LSUOp::isCboAll(in.fuOpType);
+        bool is_cbo_nz = LSUOp::isCbo(in.fuOpType) && !LSUOp::isCboZero(in.fuOpType);
 
         io.tlb_req[i].valid       = true;
         io.tlb_req[i].vaddr       = va & ((1ULL << 50) - 1ULL);
         io.tlb_req[i].fullva      = va;
         io.tlb_req[i].checkfullva = true;
-        io.tlb_req[i].cmd         = MemOpCmd::M_XWR;
+        io.tlb_req[i].cmd         = is_cbo_nz ? MemOpCmd::M_XRD : MemOpCmd::M_XWR;
         io.tlb_req[i].hyperinst   = LSUOp::isHsv(in.fuOpType);
         io.tlb_req[i].robIdx      = in.robIdx;
+        io.tlb_req[i].memidx_is_st = true;
+        io.tlb_req[i].memidx_idx   = in.sqIdx.value;
 
         if (robNeedFlush(in.robIdx, redir)) continue;
 

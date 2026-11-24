@@ -723,6 +723,24 @@ public:
         return (ch < NumIntExuCh) ? s1_toExuData[ch].read().loadDependency : std::array<uint8_t, 3>{0, 0, 0};
     }
     [[nodiscard]] const RegCache& getRegCache() const noexcept { return regCache; }
+
+    // DataPath_1.sv:2253-2270: FpRegion DataPath RFWBCollideCheckers for FEX0 (fp 0)
+    bool evalFp0WbNotBlock(bool alu2FpWenValid, bool alu3RfWenValid,
+                           bool fex0RfWenValid, bool fex0FpWenValid, bool fex0V0WenValid) {
+        intWbArb_p3.in_valid[0] = alu3RfWenValid;
+        intWbArb_p3.in_valid[1] = fex0RfWenValid;
+        intWbArb_p3.evalComb();
+
+        fpWbArb_p0.in_valid[0] = fex0FpWenValid;
+        fpWbArb_p0.in_valid[1] = alu2FpWenValid;
+        fpWbArb_p0.evalComb();
+
+        v0WbArb_p3.in_valid[0] = fex0V0WenValid;
+        v0WbArb_p3.in_valid[1] = false;
+        v0WbArb_p3.evalComb();
+
+        return intWbArb_p3.in_ready[1] && fpWbArb_p0.in_ready[0] && v0WbArb_p3.in_ready[0];
+    }
 };
 
 // ============================================================================

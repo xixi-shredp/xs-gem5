@@ -100,10 +100,13 @@ struct CsrAddr {
     static constexpr uint16_t MTVAL      = 0x343;
     static constexpr uint16_t MIP        = 0x344;
 
-    // PMP CSRs
+    // PMP & Security CSRs
     static constexpr uint16_t PMPCFG0    = 0x3A0;
     static constexpr uint16_t PMPCFG2    = 0x3A2;
-    static constexpr uint16_t PMPADDR0   = 0x3B0; // .. 0x3BF (PMPADDR15)
+    static constexpr uint16_t PMPCFG4    = 0x3A4;
+    static constexpr uint16_t PMPCFG6    = 0x3A6;
+    static constexpr uint16_t PMPADDR0   = 0x3B0; // .. 0x3CF (PMPADDR31)
+    static constexpr uint16_t MSECCFG    = 0x747;
 
     // Smrnmi CSRs (used by Flash reset springboard at 0x10000000)
     static constexpr uint16_t MNSCRATCH  = 0x740;
@@ -189,6 +192,10 @@ public:
     static constexpr uint64_t RESET_SLVPREDCTL = 0x0000000000000030ULL;
     static constexpr uint64_t RESET_SMBLOCKCTL = 0x0000000040000377ULL;
     static constexpr uint64_t RESET_SRNCTL     = 0x0000000000000005ULL;
+    // Exact MenvcfgModule.sv / SenvcfgModule.sv / HenvcfgModule.sv reset defaults
+    static constexpr uint64_t RESET_MENVCFG    = (1ULL << 63) | 0xF0ULL;
+    static constexpr uint64_t RESET_SENVCFG    = 0xF0ULL;
+    static constexpr uint64_t RESET_HENVCFG    = (1ULL << 63) | 0xF0ULL;
 
     enum class ExecState : uint8_t { Idle = 0, Finish = 1 };
 
@@ -219,7 +226,7 @@ private:
     Reg<uint64_t> mip_reg{0};
     Reg<uint64_t> mtvec_reg{0};
     Reg<uint64_t> mcounteren_reg{0};
-    Reg<uint64_t> menvcfg_reg{0};
+    Reg<uint64_t> menvcfg_reg{RESET_MENVCFG};
     Reg<uint64_t> mcountinhibit_reg{0};
     Reg<uint64_t> mscratch_reg{0};
     Reg<uint64_t> mepc_reg{0};
@@ -228,7 +235,7 @@ private:
 
     Reg<uint64_t> stvec_reg{0};
     Reg<uint64_t> scounteren_reg{0};
-    Reg<uint64_t> senvcfg_reg{0};
+    Reg<uint64_t> senvcfg_reg{RESET_SENVCFG};
     Reg<uint64_t> sscratch_reg{0};
     Reg<uint64_t> sepc_reg{0};
     Reg<uint64_t> scause_reg{0};
@@ -253,7 +260,7 @@ private:
     Reg<uint64_t> htimedelta_reg{0};
     Reg<uint64_t> hcounteren_reg{0};
     Reg<uint64_t> hgeie_reg{0};
-    Reg<uint64_t> henvcfg_reg{0};
+    Reg<uint64_t> henvcfg_reg{RESET_HENVCFG};
     Reg<uint64_t> htval_reg{0};
     Reg<uint64_t> hvip_reg{0};
     Reg<uint64_t> htinst_reg{0};
@@ -281,10 +288,10 @@ private:
     Reg<uint64_t> tdata2_reg{0};
     Reg<uint64_t> mcontext_reg{0};
 
-    // PMP CSRs
-    Reg<uint64_t> pmpcfg0_reg{0};
-    Reg<uint64_t> pmpcfg2_reg{0};
-    std::array<Reg<uint64_t>, 16> pmpaddr_regs{};
+    // PMP & Security CSRs
+    Reg<uint64_t> mseccfg_reg{0};
+    std::array<Reg<uint64_t>, 4> pmpcfg_regs{};
+    std::array<Reg<uint64_t>, 32> pmpaddr_regs{};
 
     // FP & Vector CSRs
     Reg<uint8_t>  fflags_reg{0};
@@ -304,9 +311,24 @@ private:
     Reg<bool> satpChanged_reg{false};
     Reg<bool> vsatpChanged_reg{false};
     Reg<bool> hgatpChanged_reg{false};
-    Reg<bool> distributeValid_reg{false};
-    Reg<uint16_t> distributeAddr_reg{0};
-    Reg<uint64_t> distributeData_reg{0};
+    Reg<bool> distributedWenLegal_reg{false};
+    struct TlbPmmRegBundle {
+        bool mPBMTE = false;
+        bool hPBMTE = false;
+        uint8_t pmm_mseccfg = 0;
+        uint8_t pmm_menvcfg = 0;
+        uint8_t pmm_henvcfg = 0;
+        uint8_t pmm_hstatus = 0;
+        uint8_t pmm_senvcfg = 0;
+    };
+    static constexpr BackendCsrToDecodeOut makeResetCsrToDecode() noexcept {
+        BackendCsrToDecodeOut d{};
+        d.illegalInst_fsIsOff = true;
+        d.illegalInst_vsIsOff = true;
+        return d;
+    }
+    Reg<BackendCsrToDecodeOut> csrToDecode_reg{makeResetCsrToDecode()};
+    Reg<TlbPmmRegBundle> tlbPmm_reg{};
 
     // 1:1 ExeUnitImp.sv:1844,1942 2-cycle DelayN on robio.exception and robDeqPtr
     DelayN<BackendRobExceptionIn, 2> robException_delay{};
@@ -315,6 +337,13 @@ private:
     // 1:1 NewCSR.scala:1190-1208 delayedPcFromXtvec + trapTargetUpdate + DataHoldBypass
     RegEnable<uint64_t> delayedPcFromXtvec_reg{0};
     Reg<bool> trapTargetUpdate_reg{false};
+    struct DiffArchEventLatch {
+        bool isInterrupt = false;
+        uint64_t causeNo = 0;
+        bool irToHS = false;
+        bool irToVS = false;
+    };
+    RegEnable<DiffArchEventLatch> diffArchEvent_reg{};
     RegEnable<TrapTargetBundle> heldTrapTarget_reg{};
 
     // 1:1 NewCSR (1c s_idle -> s_finish) + wrapper/CSR.scala 3-cycle non-xret tail DelayN
@@ -336,6 +365,138 @@ private:
         bool vsDirty = ((v & MSTATUS_VS) == MSTATUS_VS);
         if (fsDirty || vsDirty) v |= MSTATUS_SD;
         return v;
+    }
+
+    static uint64_t canonicalizeMenvcfg(uint64_t w, uint64_t cur) noexcept {
+        constexpr uint64_t directMask = (1ULL << 63) | (1ULL << 62) | (1ULL << 60) |
+                                        (1ULL << 59) | (1ULL << 7)  | (1ULL << 6);
+        uint64_t v = w & directMask;
+        uint8_t pmm = static_cast<uint8_t>((w >> 32) & 0x3u);
+        v |= ((pmm == 0u || pmm == 2u || pmm == 3u) ? (w & (3ULL << 32)) : (cur & (3ULL << 32)));
+        uint8_t cbie = static_cast<uint8_t>((w >> 4) & 0x3u);
+        v |= ((cbie == 0u || cbie == 1u || cbie == 3u) ? (w & (3ULL << 4)) : (cur & (3ULL << 4)));
+        return v;
+    }
+
+    static uint64_t canonicalizeSenvcfg(uint64_t w, uint64_t cur) noexcept {
+        constexpr uint64_t directMask = (1ULL << 7) | (1ULL << 6);
+        uint64_t v = w & directMask;
+        uint8_t pmm = static_cast<uint8_t>((w >> 32) & 0x3u);
+        v |= ((pmm == 0u || pmm == 2u || pmm == 3u) ? (w & (3ULL << 32)) : (cur & (3ULL << 32)));
+        uint8_t cbie = static_cast<uint8_t>((w >> 4) & 0x3u);
+        v |= ((cbie == 0u || cbie == 1u || cbie == 3u) ? (w & (3ULL << 4)) : (cur & (3ULL << 4)));
+        return v;
+    }
+
+    static uint64_t canonicalizeHenvcfg(uint64_t w, uint64_t cur) noexcept {
+        constexpr uint64_t directMask = (1ULL << 63) | (1ULL << 62) | (1ULL << 59) |
+                                        (1ULL << 7)  | (1ULL << 6);
+        uint64_t v = w & directMask;
+        uint8_t pmm = static_cast<uint8_t>((w >> 32) & 0x3u);
+        v |= ((pmm == 0u || pmm == 2u || pmm == 3u) ? (w & (3ULL << 32)) : (cur & (3ULL << 32)));
+        uint8_t cbie = static_cast<uint8_t>((w >> 4) & 0x3u);
+        v |= ((cbie == 0u || cbie == 1u || cbie == 3u) ? (w & (3ULL << 4)) : (cur & (3ULL << 4)));
+        return v;
+    }
+
+    void initDefaultMcustomPMA() noexcept {
+        for (auto& r : mcustom_regs) r.q = r.d = 0ULL;
+        // Exact PMP.sv:1388-1423 & PMAEntryHandleModule.sv:381-415 reset values for 0x7C0..0x7E7
+        mcustom_regs[0x7C4 - 0x7C0].q = mcustom_regs[0x7C4 - 0x7C0].d = 0x0B0B0B0F0B000000ULL;
+        mcustom_regs[0x7C6 - 0x7C0].q = mcustom_regs[0x7C6 - 0x7C0].d = 0x186F0B080B0B0B0FULL;
+        static constexpr std::array<uint64_t, 13> kPmaAddr19To31 = {
+            0x4000000ULL, 0x8000000ULL, 0xC004000ULL, 0xC014000ULL,
+            0xE008000ULL, 0xE008400ULL, 0xE008800ULL, 0xE400000ULL,
+            0xE400800ULL, 0xE800000ULL, 0x20000000ULL, 0x20000000000ULL,
+            0x1FFFFFFFFFFFULL
+        };
+        for (size_t i = 0; i < kPmaAddr19To31.size(); ++i) {
+            size_t slot = (0x7C8 - 0x7C0) + 19 + i;
+            mcustom_regs[slot].q = mcustom_regs[slot].d = kPmaAddr19To31[i];
+        }
+    }
+
+    [[nodiscard]] BackendCsrToDecodeOut computeCombToDecode() const noexcept {
+        // Exact 1:1 NewCSR.scala:1579-1617 combinational equations
+        const uint64_t mst     = mstatus_reg.read();
+        const uint64_t hst     = hstatus_reg.read();
+        const uint64_t vst     = readVsstatus();
+        const uint64_t menvcfg = menvcfg_reg.read();
+        const uint64_t senvcfg = senvcfg_reg.read();
+        const uint64_t henvcfg = henvcfg_reg.read();
+        const uint8_t  priv    = priv_reg.read();
+        const bool     vmode   = isVirtMode();
+
+        const bool isModeM  = (priv == 3u);
+        const bool isModeHS = !vmode && (priv == 1u);
+        const bool isModeHU = !vmode && (priv == 0u);
+        const bool isModeVS = vmode && (priv == 1u);
+        const bool isModeVU = vmode && (priv == 0u);
+
+        const bool tvm  = (mst & MSTATUS_TVM) != 0;
+        const bool tw   = (mst & MSTATUS_TW) != 0;
+        const bool vtvm = ((hst >> 20) & 1u) != 0;
+        const bool vtw  = ((hst >> 21) & 1u) != 0;
+        const bool hu   = ((hst >> 9)  & 1u) != 0;
+
+        const bool m_cbze  = ((menvcfg >> 7) & 1u) != 0;
+        const bool m_cbcfe = ((menvcfg >> 6) & 1u) != 0;
+        const uint8_t m_cbie = static_cast<uint8_t>((menvcfg >> 4) & 0x3u);
+
+        const bool s_cbze  = ((senvcfg >> 7) & 1u) != 0;
+        const bool s_cbcfe = ((senvcfg >> 6) & 1u) != 0;
+        const uint8_t s_cbie = static_cast<uint8_t>((senvcfg >> 4) & 0x3u);
+
+        const bool h_cbze  = ((henvcfg >> 7) & 1u) != 0;
+        const bool h_cbcfe = ((henvcfg >> 6) & 1u) != 0;
+        const uint8_t h_cbie = static_cast<uint8_t>((henvcfg >> 4) & 0x3u);
+
+        const uint8_t frm = frm_reg.read();
+
+        BackendCsrToDecodeOut d{};
+        d.illegalInst_sfenceVMA  = (isModeHS && tvm) || isModeHU;
+        d.virtualInst_sfenceVMA  = (isModeVS && vtvm) || isModeVU;
+        d.illegalInst_sfencePart = isModeHU;
+        d.virtualInst_sfencePart = isModeVU;
+        d.illegalInst_hfenceGVMA = (isModeHS && tvm) || isModeHU;
+        d.illegalInst_hfenceVVMA = isModeHU;
+        d.virtualInst_hfence     = isModeVS || isModeVU;
+        d.illegalInst_hlsv       = isModeHU && !hu;
+        d.virtualInst_hlsv       = isModeVS || isModeVU;
+        d.illegalInst_fsIsOff    = ((mst & MSTATUS_FS) == 0) || ((isModeVS || isModeVU) && ((vst & MSTATUS_FS) == 0));
+        d.illegalInst_vsIsOff    = ((mst & MSTATUS_VS) == 0) || ((isModeVS || isModeVU) && ((vst & MSTATUS_VS) == 0));
+        d.illegalInst_wfi        = isModeHU || (!isModeM && tw);
+        d.virtualInst_wfi        = (isModeVS && !tw && vtw) || (isModeVU && !tw);
+        d.illegalInst_wrs_nto    = !isModeM && tw;
+        d.virtualInst_wrs_nto    = vmode && !tw && vtw;
+        d.illegalInst_frm        = (frm >= 5u && frm != 7u);
+
+        d.illegalInst_cboZ  = (!isModeM && !m_cbze) || (isModeHU && !s_cbze);
+        d.virtualInst_cboZ  = m_cbze && ((isModeVS && !h_cbze) || (isModeVU && !(h_cbze && s_cbze)));
+        d.illegalInst_cboCF = (!isModeM && !m_cbcfe) || (isModeHU && !s_cbcfe);
+        d.virtualInst_cboCF = m_cbcfe && ((isModeVS && !h_cbcfe) || (isModeVU && !(h_cbcfe && s_cbcfe)));
+        d.illegalInst_cboI  = (!isModeM && m_cbie == 0u) || (isModeHU && s_cbie == 0u);
+        d.virtualInst_cboI  = (m_cbie != 0u) &&
+                              ((isModeVS && h_cbie == 0u) || (isModeVU && (h_cbie == 0u || s_cbie == 0u)));
+        d.special_cboI2F    = !d.illegalInst_cboI && !d.virtualInst_cboI &&
+                              ((m_cbie == 1u && !isModeM) ||
+                               (s_cbie == 1u && (isModeHU || isModeVU)) ||
+                               (h_cbie == 1u && (isModeVS || isModeVU)));
+        return d;
+    }
+
+    [[nodiscard]] TlbPmmRegBundle computeCombTlbPmm() const noexcept {
+        const uint64_t menv = menvcfg_reg.read();
+        const uint64_t henv = henvcfg_reg.read();
+        TlbPmmRegBundle p{};
+        p.mPBMTE = ((menv >> 62) & 1u) != 0;
+        p.hPBMTE = (((menv >> 62) & 1u) != 0) && (((henv >> 62) & 1u) != 0);
+        p.pmm_mseccfg = static_cast<uint8_t>((mseccfg_reg.read() >> 32) & 0x3u);
+        p.pmm_menvcfg = static_cast<uint8_t>((menv >> 32) & 0x3u);
+        p.pmm_henvcfg = static_cast<uint8_t>((henv >> 32) & 0x3u);
+        p.pmm_hstatus = static_cast<uint8_t>((hstatus_reg.read() >> 48) & 0x3u);
+        p.pmm_senvcfg = static_cast<uint8_t>((senvcfg_reg.read() >> 32) & 0x3u);
+        return p;
     }
 
     // 1:1 VSstatusModule.sv: writable mask + UXL=2 + DTE-gated SDT->SIE clear + SD=(FS==3 || VS==3)
@@ -436,13 +597,15 @@ private:
         io_customCtrl.fusion_enable = (srn >> 0) & 1u;
         io_customCtrl.wfi_enable    = (srn >> 2) & 1u;
 
-        io_customCtrl.distribute_csr_w_valid = distributeValid_reg.read();
-        io_customCtrl.distribute_csr_w_addr  = distributeAddr_reg.read();
-        io_customCtrl.distribute_csr_w_data  = distributeData_reg.read();
+        // wrapper/CSR.scala:411-413: distribute_csr driven directly by distributedWenLegal & waddrReg/wdataReg
+        io_customCtrl.distribute_csr_w_valid = distributedWenLegal_reg.read();
+        io_customCtrl.distribute_csr_w_addr  = waddr_reg.read();
+        io_customCtrl.distribute_csr_w_data  = wdata_reg.read();
 
-        uint64_t mst = mstatus_reg.read();
-        io_customCtrl.fsIsOff = ((mst & MSTATUS_FS) == 0);
-        io_customCtrl.vsIsOff = ((mst & MSTATUS_VS) == 0);
+        // wrapper/CSR.scala:421: custom.fsIsOff := csrMod.io.toDecode.illegalInst.fsIsOff (combinational!)
+        const auto combDec = computeCombToDecode();
+        io_customCtrl.fsIsOff = combDec.illegalInst_fsIsOff;
+        io_customCtrl.vsIsOff = combDec.illegalInst_vsIsOff;
         io_customCtrl.singlestep = false;
     }
 
@@ -472,26 +635,31 @@ private:
         uint64_t vst = readVsstatus();
         io_tlbCsr.priv_mxr   = ((mst & MSTATUS_MXR) != 0);
         io_tlbCsr.priv_sum   = ((mst & MSTATUS_SUM) != 0);
+        io_tlbCsr.priv_vmxr  = ((vst & MSTATUS_MXR) != 0);
+        io_tlbCsr.priv_vsum  = ((vst & MSTATUS_SUM) != 0);
         io_tlbCsr.priv_spvp  = ((hstatus_reg.read() >> 8) & 1u) != 0;
         io_tlbCsr.priv_virt  = vmode;
         io_tlbCsr.priv_imode = priv;
-        io_tlbCsr.priv_dmode = ((mst & MSTATUS_MPRV) != 0 && priv == 3)
+        // NewCSR.scala:1557-1566: NMIE==0 forces MPRV to behave as 0!
+        bool nmieEn = ((mnstatus_reg.read() >> 3) & 1u) != 0;
+        io_tlbCsr.priv_dmode = (((mst & MSTATUS_MPRV) != 0) && nmieEn)
             ? static_cast<uint8_t>((mst >> 11) & 0x3u)
             : priv;
-        io_tlbCsr.mPBMTE = ((menvcfg_reg.read() >> 62) & 1u) != 0;
-        io_tlbCsr.hPBMTE = ((henvcfg_reg.read() >> 62) & 1u) != 0;
+        const auto pmmReg = tlbPmm_reg.read();
+        io_tlbCsr.mPBMTE      = pmmReg.mPBMTE;
+        io_tlbCsr.hPBMTE      = pmmReg.hPBMTE;
+        io_tlbCsr.pmm_mseccfg = pmmReg.pmm_mseccfg;
+        io_tlbCsr.pmm_menvcfg = pmmReg.pmm_menvcfg;
+        io_tlbCsr.pmm_henvcfg = pmmReg.pmm_henvcfg;
+        io_tlbCsr.pmm_hstatus = pmmReg.pmm_hstatus;
+        io_tlbCsr.pmm_senvcfg = pmmReg.pmm_senvcfg;
 
         uint8_t effItlbMode = vmode ? io_tlbCsr.vsatp_mode : io_tlbCsr.satp_mode;
         io_instrAddrTransType_sv39 = (priv < 3) && (effItlbMode == 8);
         io_instrAddrTransType_sv48 = (priv < 3) && (effItlbMode == 9);
 
-        io_csrToDecode = BackendCsrToDecodeOut{};
-        io_csrToDecode.illegalInst_fsIsOff    = ((mst & MSTATUS_FS) == 0) || (vmode && ((vst & MSTATUS_FS) == 0));
-        io_csrToDecode.illegalInst_vsIsOff    = ((mst & MSTATUS_VS) == 0) || (vmode && ((vst & MSTATUS_VS) == 0));
-        io_csrToDecode.illegalInst_sfenceVMA  = (priv == 0) || (priv == 1 && ((mst & MSTATUS_TVM) != 0));
-        io_csrToDecode.illegalInst_wfi        = (priv == 0) || (priv < 3 && ((mst & MSTATUS_TW) != 0)) ||
-                                                !io_customCtrl.wfi_enable;
-        io_csrToDecode.illegalInst_frm        = (frm_reg.read() >= 5 && frm_reg.read() != 7);
+        // wrapper/CSR.scala:426: csrToDecode := RegNext(csrMod.io.toDecode)
+        io_csrToDecode = csrToDecode_reg.read();
     }
 
 public:
@@ -611,7 +779,7 @@ public:
             slvpredctl_reg.reset();
             smblockctl_reg.reset();
             srnctl_reg.reset();
-            for (auto& r : mcustom_regs) r.reset();
+            initDefaultMcustomPMA();
             for (auto& r : mhpmcounter_regs) r.reset();
 
             tselect_reg.reset();
@@ -619,8 +787,8 @@ public:
             tdata2_reg.reset();
             mcontext_reg.reset();
 
-            pmpcfg0_reg.reset();
-            pmpcfg2_reg.reset();
+            mseccfg_reg.reset();
+            for (auto& r : pmpcfg_regs) r.reset();
             for (auto& r : pmpaddr_regs) r.reset();
 
             fflags_reg.reset();
@@ -638,14 +806,15 @@ public:
             satpChanged_reg.reset();
             vsatpChanged_reg.reset();
             hgatpChanged_reg.reset();
-            distributeValid_reg.reset();
-            distributeAddr_reg.reset();
-            distributeData_reg.reset();
+            distributedWenLegal_reg.reset();
+            csrToDecode_reg.reset();
+            tlbPmm_reg.reset();
 
             robException_delay.reset();
             robDeqPtr_delay.reset();
             delayedPcFromXtvec_reg.reset();
             trapTargetUpdate_reg.reset();
+            diffArchEvent_reg.reset();
             heldTrapTarget_reg.reset();
 
             state_reg.reset();
@@ -722,7 +891,11 @@ public:
         case CsrAddr::HTIMEDELTA: return htimedelta_reg.read();
         case CsrAddr::HCOUNTEREN: return hcounteren_reg.read();
         case CsrAddr::HGEIE:      return hgeie_reg.read();
-        case CsrAddr::HENVCFG:    return henvcfg_reg.read();
+        case CsrAddr::HENVCFG: {
+            constexpr uint64_t mMask = (1ULL << 63) | (1ULL << 62) | (1ULL << 59);
+            uint64_t h = henvcfg_reg.read();
+            return (h & ~mMask) | (h & menvcfg_reg.read() & mMask);
+        }
         case CsrAddr::HTVAL:      return htval_reg.read();
         case CsrAddr::HIP:        return (effectiveMip() | hvip_reg.read()) & 0x1444ULL;
         case CsrAddr::HVIP:       return hvip_reg.read();
@@ -745,13 +918,16 @@ public:
         case CsrAddr::MTVAL:      return mtval_reg.read();
         case CsrAddr::MIP:        return effectiveMip();
 
-        case CsrAddr::PMPCFG0:    return pmpcfg0_reg.read();
-        case CsrAddr::PMPCFG2:    return pmpcfg2_reg.read();
+        case CsrAddr::PMPCFG0:    return pmpcfg_regs[0].read();
+        case CsrAddr::PMPCFG2:    return pmpcfg_regs[1].read();
+        case CsrAddr::PMPCFG4:    return pmpcfg_regs[2].read();
+        case CsrAddr::PMPCFG6:    return pmpcfg_regs[3].read();
 
         case CsrAddr::MNSCRATCH:  return mnscratch_reg.read();
         case CsrAddr::MNEPC:      return mnepc_reg.read();
         case CsrAddr::MNCAUSE:    return mncause_reg.read();
         case CsrAddr::MNSTATUS:   return mnstatus_reg.read();
+        case CsrAddr::MSECCFG:    return mseccfg_reg.read();
 
         case CsrAddr::TSELECT:    return tselect_reg.read();
         case CsrAddr::TDATA1:     return tdata1_reg.read();
@@ -764,7 +940,7 @@ public:
         case CsrAddr::MHARTID:    return static_cast<uint64_t>(io_hartId);
         case CsrAddr::MCONFIGPTR: return 0ULL;
         default:
-            if (addr >= CsrAddr::PMPADDR0 && addr < CsrAddr::PMPADDR0 + 16) {
+            if (addr >= CsrAddr::PMPADDR0 && addr < CsrAddr::PMPADDR0 + 32) {
                 return pmpaddr_regs[addr - CsrAddr::PMPADDR0].read();
             }
             if (addr >= 0x7C0u && addr <= 0x7FFu) {
@@ -863,10 +1039,11 @@ public:
         uint64_t nextTdata2   = tdata2_reg.read();
         uint64_t nextMcontext = mcontext_reg.read();
 
-        uint64_t nextPmpcfg0 = pmpcfg0_reg.read();
-        uint64_t nextPmpcfg2 = pmpcfg2_reg.read();
-        std::array<uint64_t, 16> nextPmpaddr{};
-        for (size_t i = 0; i < 16; ++i) nextPmpaddr[i] = pmpaddr_regs[i].read();
+        uint64_t nextMseccfg = mseccfg_reg.read();
+        std::array<uint64_t, 4> nextPmpcfg{};
+        for (size_t i = 0; i < 4; ++i) nextPmpcfg[i] = pmpcfg_regs[i].read();
+        std::array<uint64_t, 32> nextPmpaddr{};
+        for (size_t i = 0; i < 32; ++i) nextPmpaddr[i] = pmpaddr_regs[i].read();
         std::array<uint64_t, 64> nextMcustom{};
         for (size_t i = 0; i < 64; ++i) nextMcustom[i] = mcustom_regs[i].read();
 
@@ -929,9 +1106,7 @@ public:
         bool nextSatpChanged  = false;
         bool nextVsatpChanged = false;
         bool nextHgatpChanged = false;
-        bool nextDistValid    = false;
-        uint16_t nextDistAddr = 0;
-        uint64_t nextDistData = 0;
+        bool nextDistWenLegal = false;
         io_satpChanged = satpChanged_reg.read();
 
         // 1:1 NewCSR.scala:1190-1208: evaluate T4/T5+ trapTargetPc DataHoldBypass from post-trap privState
@@ -1067,9 +1242,11 @@ public:
             }
             delayedPcFromXtvec_reg.update(pcFromXtvec, true);
             trapTargetUpdate_reg.write(true);
+            diffArchEvent_reg.update(DiffArchEventLatch{isInt, causeCode, isInt && toS && !toVS, isInt && toVS}, true);
         } else {
             delayedPcFromXtvec_reg.update(delayedPcFromXtvec_reg.read(), false);
             trapTargetUpdate_reg.write(false);
+            diffArchEvent_reg.update(diffArchEvent_reg.read(), false);
         }
 
         // 2. NewCSR FSM (1c s_idle -> s_finish) + 3-cycle non-xret DelayN
@@ -1089,6 +1266,30 @@ public:
         if (curState == ExecState::Idle) {
             if (io_in.fire()) {
                 const auto& inB = io_in.bits;
+                // wrapper/CSR.scala:102-103: waddrReg/wdataReg latch on io.in.fire regardless of flush/doWen
+                {
+                    uint16_t f0 = inB.uop.fuOpType & 0x3Fu;
+                    uint32_t rawImm0 = inB.uop.imm;
+                    uint16_t addr0 = static_cast<uint16_t>(rawImm0 & 0xFFFu);
+                    uint8_t  zimm0 = static_cast<uint8_t>((rawImm0 >> 12) & 0x1Fu);
+                    if (rawImm0 == 0 && ((inB.uop.instr & 0x7Fu) == 0x73u)) {
+                        addr0 = static_cast<uint16_t>((inB.uop.instr >> 20) & 0xFFFu);
+                        zimm0 = static_cast<uint8_t>((inB.uop.instr >> 15) & 0x1Fu);
+                    }
+                    bool isAcc0  = (f0 & 0x08u) != 0;
+                    bool useImm0 = (f0 & 0x04u) != 0;
+                    uint8_t sub0 = static_cast<uint8_t>(f0 & 0x03u);
+                    uint64_t src0 = useImm0 ? static_cast<uint64_t>(zimm0) : inB.src[0];
+                    uint64_t regOut0 = readCsr(addr0);
+                    uint64_t wd0 = 0ULL;
+                    if (isAcc0) {
+                        if (sub0 == 1u) wd0 = src0;
+                        else if (sub0 == 2u) wd0 = regOut0 | src0;
+                        else if (sub0 == 3u) wd0 = regOut0 & ~src0;
+                    }
+                    waddr_reg.write(addr0);
+                    wdata_reg.write(wd0);
+                }
                 bool flushed = io_flush.valid && robNeedFlush(inB.uop.robIdx, io_flush.bits);
                 if (!flushed) {
                     uint16_t func = inB.uop.fuOpType & 0x3Fu;
@@ -1128,49 +1329,66 @@ public:
                             pay.out.exceptionCause = 3ULL;
                             pay.out.exceptionTval = inB.uop.pc;
                             pay.exceptionVec = (1u << 3);
-                        } else if (csrAddr == CsrOpEnc::PRIV_MRET && priv_reg.read() == 3) {
+                        } else if ((csrAddr == CsrOpEnc::PRIV_MRET && priv_reg.read() == 3) ||
+                                   (csrAddr == CsrOpEnc::PRIV_SRET &&
+                                    (priv_reg.read() == 3 ||
+                                     (priv_reg.read() == 1 && ((mstatus_reg.read() & MSTATUS_TSR) == 0)))) ||
+                                   (csrAddr == CsrOpEnc::PRIV_MNRET && priv_reg.read() == 3)) {
+                            // wrapper/CSR.scala:336-348 & MretEvent/SretEvent/MNretEvent:
+                            // redirect := 0.U.asTypeOf(redirect) -> redirect.pc === 0.U,
+                            // redirect.backendIPF/IAF/IGPF := csrMod.io.xretTargetPc.bits.raiseIPF/IAF/IGPF
                             isXRet = true;
-                            retOp = 1;
+                            uint64_t epcTgt = 0ULL;
+                            uint8_t outPriv = 0u;
+                            bool outVirt = false;
+                            if (csrAddr == CsrOpEnc::PRIV_MRET) {
+                                retOp = 1;
+                                epcTgt = mepc_reg.read();
+                                outPriv = static_cast<uint8_t>((mstatus_reg.read() >> 11) & 0x3u);
+                                outVirt = (outPriv < 3u) && ((mstatus_reg.read() & MSTATUS_MPV) != 0);
+                            } else if (csrAddr == CsrOpEnc::PRIV_SRET) {
+                                retOp = 2;
+                                if (isModeVS()) {
+                                    epcTgt = vsepc_reg.read();
+                                    outPriv = (vsstatus_reg.read() & MSTATUS_SPP) ? 1u : 0u;
+                                    outVirt = true;
+                                } else {
+                                    epcTgt = sepc_reg.read();
+                                    outPriv = (mstatus_reg.read() & MSTATUS_SPP) ? 1u : 0u;
+                                    outVirt = ((hstatus_reg.read() >> 7) & 1u) != 0;
+                                }
+                            } else {
+                                retOp = 3;
+                                epcTgt = mnepc_reg.read();
+                                outPriv = static_cast<uint8_t>((mnstatus_reg.read() >> 11) & 0x3u);
+                                outVirt = (outPriv < 3u) && (((mnstatus_reg.read() >> 7) & 1u) != 0);
+                            }
+                            bool isM = (outPriv == 3u);
+                            uint8_t satpMode  = static_cast<uint8_t>((satp_reg.read()  >> 60) & 0xFu);
+                            uint8_t vsatpMode = static_cast<uint8_t>((vsatp_reg.read() >> 60) & 0xFu);
+                            uint8_t hgatpMode = static_cast<uint8_t>((hgatp_reg.read() >> 60) & 0xFu);
+                            bool bare   = isM || (!outVirt && satpMode == 0u) || (outVirt && vsatpMode == 0u && hgatpMode == 0u);
+                            bool xSv39  = (!isM && !outVirt && satpMode == 8u) || (outVirt && vsatpMode == 8u);
+                            bool xSv48  = (!isM && !outVirt && satpMode == 9u) || (outVirt && vsatpMode == 9u);
+                            bool xSv39x4 = outVirt && (vsatpMode == 0u) && (hgatpMode == 8u);
+                            bool xSv48x4 = outVirt && (vsatpMode == 0u) && (hgatpMode == 9u);
+                            uint64_t sext39 = ((epcTgt >> 38) & 1ULL) ? (~0ULL << 39) : 0ULL;
+                            uint64_t sext48 = ((epcTgt >> 47) & 1ULL) ? (~0ULL << 48) : 0ULL;
+
                             redir.robIdx = inB.uop.robIdx;
                             redir.ftqIdx = inB.uop.ftqPtr;
                             redir.ftqOffset = inB.uop.ftqOffset;
                             redir.level = RedirectLevel::FlushAfter;
                             redir.taken = true;
                             redir.isMisPred = false;
-                            redir.pc = inB.uop.pc;
-                            redir.target = mepc_reg.read();
-                            redir.fullTarget = mepc_reg.read();
-                            pay.out.redirect.valid = true;
-                            pay.out.redirect.bits = redir.toRedirectBundle();
-                        } else if (csrAddr == CsrOpEnc::PRIV_SRET &&
-                                   (priv_reg.read() == 3 ||
-                                    (priv_reg.read() == 1 && ((mstatus_reg.read() & MSTATUS_TSR) == 0)))) {
-                            isXRet = true;
-                            retOp = 2;
-                            redir.robIdx = inB.uop.robIdx;
-                            redir.ftqIdx = inB.uop.ftqPtr;
-                            redir.ftqOffset = inB.uop.ftqOffset;
-                            redir.level = RedirectLevel::FlushAfter;
-                            redir.taken = true;
-                            redir.isMisPred = false;
-                            redir.pc = inB.uop.pc;
-                            uint64_t epcTgt = isModeVS() ? vsepc_reg.read() : sepc_reg.read();
+                            redir.pc = 0ULL;
                             redir.target = epcTgt;
                             redir.fullTarget = epcTgt;
-                            pay.out.redirect.valid = true;
-                            pay.out.redirect.bits = redir.toRedirectBundle();
-                        } else if (csrAddr == CsrOpEnc::PRIV_MNRET && priv_reg.read() == 3) {
-                            isXRet = true;
-                            retOp = 3;
-                            redir.robIdx = inB.uop.robIdx;
-                            redir.ftqIdx = inB.uop.ftqPtr;
-                            redir.ftqOffset = inB.uop.ftqOffset;
-                            redir.level = RedirectLevel::FlushAfter;
-                            redir.taken = true;
-                            redir.isMisPred = false;
-                            redir.pc = inB.uop.pc;
-                            redir.target = mnepc_reg.read();
-                            redir.fullTarget = mnepc_reg.read();
+                            redir.backendIPF  = (xSv39 && ((epcTgt & (~0ULL << 39)) != sext39)) ||
+                                                (xSv48 && ((epcTgt & (~0ULL << 48)) != sext48));
+                            redir.backendIAF  = bare && ((epcTgt >> DefaultConfigParams::PAddrBits) != 0ULL);
+                            redir.backendIGPF = (xSv39x4 && ((epcTgt >> 41) != 0ULL)) ||
+                                                (xSv48x4 && ((epcTgt >> 50) != 0ULL));
                             pay.out.redirect.valid = true;
                             pay.out.redirect.bits = redir.toRedirectBundle();
                         } else if (csrAddr == CsrOpEnc::PRIV_DRET) {
@@ -1259,12 +1477,58 @@ public:
                         pay.out.uop.flushPipe = false;
                     }
 
+                    uint8_t rop = retOp;
+                    if (rop == 1) { // MRET
+                        uint8_t mpp = static_cast<uint8_t>((nextMstatus >> 11) & 0x3u);
+                        bool mpv  = ((nextMstatus & MSTATUS_MPV) != 0);
+                        bool mpie = (nextMstatus & MSTATUS_MPIE) != 0;
+                        nextMstatus = (nextMstatus & ~(MSTATUS_MIE | MSTATUS_MPP | MSTATUS_MPV |
+                                                               (mpp < 3 ? MSTATUS_MPRV : 0ULL))) |
+                                          (mpie ? MSTATUS_MIE : 0ULL) | MSTATUS_MPIE;
+                        nextMstatus = canonicalizeMstatus(nextMstatus);
+                        nextVirt = (mpp < 3) && mpv;
+                        nextPriv = mpp;
+                    } else if (rop == 2) { // SRET
+                        if (isModeVS()) {
+                            uint8_t spp = (nextVsstatus & MSTATUS_SPP) ? 1u : 0u;
+                            bool spie = (nextVsstatus & MSTATUS_SPIE) != 0;
+                            nextVsstatus = (nextVsstatus & ~(MSTATUS_SIE | MSTATUS_SPP)) |
+                                               (spie ? MSTATUS_SIE : 0ULL) | MSTATUS_SPIE;
+                            nextVsstatus = canonicalizeVsstatus(nextVsstatus, nextMenvcfg, nextHenvcfg);
+                            nextVirt = true;
+                            nextPriv = spp;
+                        } else {
+                            uint8_t spp = (nextMstatus & MSTATUS_SPP) ? 1u : 0u;
+                            bool spie = (nextMstatus & MSTATUS_SPIE) != 0;
+                            bool spv  = ((nextHstatus >> 7) & 1u) != 0;
+                            nextMstatus = (nextMstatus & ~(MSTATUS_SIE | MSTATUS_SPP | MSTATUS_MPRV)) |
+                                              (spie ? MSTATUS_SIE : 0ULL) | MSTATUS_SPIE;
+                            nextMstatus = canonicalizeMstatus(nextMstatus);
+                            nextHstatus &= ~(1ULL << 7);
+                            nextVirt = spv;
+                            nextPriv = spp;
+                        }
+                    } else if (rop == 3) { // MNRET
+                        uint8_t mnpp = static_cast<uint8_t>((nextMnstatus >> 11) & 0x3u);
+                        bool mnpv = ((nextMnstatus >> 7) & 1u) != 0;
+                        nextMnstatus |= (1ULL << 3); // set NMIE=1
+                        if (mnpp < 3) nextMstatus &= ~MSTATUS_MPRV;
+                        nextVirt = (mnpp < 3) && mnpv;
+                        nextPriv = mnpp;
+                    }
+
                     pending_reg.write(pay);
                     pendingRedirect_reg.write(redir);
                     isXRet_reg.write(isXRet);
-                    waddr_reg.write(csrAddr);
-                    wdata_reg.write(wdata);
-                    wen_reg.write(doWen);
+                    bool legalWen = doWen && !pay.out.exceptionValid && ((csrAddr >> 10) != 0x3u);
+                    if (doWen && ((csrAddr >> 10) == 0x3u) && !pay.out.exceptionValid) {
+                        pay.out.exceptionValid = true;
+                        pay.out.exceptionCause = 2ULL;
+                        pay.exceptionVec = (1u << 2);
+                        pending_reg.write(pay);
+                    }
+                    wen_reg.write(legalWen);
+                    nextDistWenLegal = legalWen;
                     retOp_reg.write(retOp);
                     nextState = ExecState::Finish;
                 }
@@ -1319,7 +1583,7 @@ public:
                         else            nextStvec  = w & ~2ULL;
                         break;
                     case CsrAddr::SCOUNTEREN: nextScntEn     = w; break;
-                    case CsrAddr::SENVCFG:    nextSenvcfg    = w; break;
+                    case CsrAddr::SENVCFG:    nextSenvcfg    = canonicalizeSenvcfg(w, nextSenvcfg); break;
                     case CsrAddr::SSCRATCH:
                         if (isModeVS()) nextVsscratch = w;
                         else            nextSscratch  = w;
@@ -1403,7 +1667,7 @@ public:
                     case CsrAddr::HTIMEDELTA: nextHtimedelta = w; break;
                     case CsrAddr::HCOUNTEREN: nextHcounteren = w; break;
                     case CsrAddr::HGEIE:      nextHgeie      = w; break;
-                    case CsrAddr::HENVCFG:    nextHenvcfg    = w; break;
+                    case CsrAddr::HENVCFG:    nextHenvcfg    = canonicalizeHenvcfg(w, nextHenvcfg); break;
                     case CsrAddr::HTVAL:      nextHtval      = w; break;
                     case CsrAddr::HIP:        nextHvip       = (nextHvip & ~0x4ULL) | (w & 0x4ULL); break;
                     case CsrAddr::HVIP:       nextHvip       = w & 0x444ULL; break;
@@ -1420,7 +1684,7 @@ public:
                     case CsrAddr::MIE:        nextMie        = w; break;
                     case CsrAddr::MTVEC:      nextMtvec      = w & ~2ULL; break;
                     case CsrAddr::MCOUNTEREN: nextMcntEn     = w; break;
-                    case CsrAddr::MENVCFG:    nextMenvcfg    = w; break;
+                    case CsrAddr::MENVCFG:    nextMenvcfg    = canonicalizeMenvcfg(w, nextMenvcfg); break;
                     case CsrAddr::MCOUNTINHIBIT: nextMcntInh = w; break;
                     case CsrAddr::MSCRATCH:   nextMscratch   = w; break;
                     case CsrAddr::MEPC:       nextMepc       = w & ~1ULL; break;
@@ -1431,18 +1695,11 @@ public:
                         nextMip = (nextMip & ~writableMip) | (w & writableMip);
                         break;
                     }
-                    case CsrAddr::PMPCFG0:
-                        nextPmpcfg0   = w;
-                        nextDistValid = true;
-                        nextDistAddr  = a;
-                        nextDistData  = w;
-                        break;
-                    case CsrAddr::PMPCFG2:
-                        nextPmpcfg2   = w;
-                        nextDistValid = true;
-                        nextDistAddr  = a;
-                        nextDistData  = w;
-                        break;
+                    case CsrAddr::PMPCFG0:    nextPmpcfg[0]  = w; break;
+                    case CsrAddr::PMPCFG2:    nextPmpcfg[1]  = w; break;
+                    case CsrAddr::PMPCFG4:    nextPmpcfg[2]  = w; break;
+                    case CsrAddr::PMPCFG6:    nextPmpcfg[3]  = w; break;
+                    case CsrAddr::MSECCFG:    nextMseccfg    = w & ((3ULL << 32) | 0x7ULL); break;
                     case CsrAddr::MNSCRATCH:  nextMnscratch  = w; break;
                     case CsrAddr::MNEPC:      nextMnepc      = w & ~1ULL; break;
                     case CsrAddr::MNCAUSE:    nextMncause    = w; break;
@@ -1464,11 +1721,8 @@ public:
                     case CsrAddr::MCYCLE:     mcycle_reg.write(w); break;
                     case CsrAddr::MINSTRET:   minstret_reg.write(w); break;
                     default:
-                        if (a >= CsrAddr::PMPADDR0 && a < CsrAddr::PMPADDR0 + 16) {
+                        if (a >= CsrAddr::PMPADDR0 && a < CsrAddr::PMPADDR0 + 32) {
                             nextPmpaddr[a - CsrAddr::PMPADDR0] = w & ((1ULL << 46) - 1ULL);
-                            nextDistValid = true;
-                            nextDistAddr  = a;
-                            nextDistData  = w;
                         } else if (a >= 0x7C0u && a <= 0x7FFu) {
                             nextMcustom[a - 0x7C0u] = w;
                         }
@@ -1476,45 +1730,7 @@ public:
                     }
                 }
 
-                uint8_t rop = retOp_reg.read();
-                if (rop == 1) { // MRET
-                    uint8_t mpp = static_cast<uint8_t>((nextMstatus >> 11) & 0x3u);
-                    bool mpv  = ((nextMstatus & MSTATUS_MPV) != 0);
-                    bool mpie = (nextMstatus & MSTATUS_MPIE) != 0;
-                    nextMstatus = (nextMstatus & ~(MSTATUS_MIE | MSTATUS_MPP | MSTATUS_MPV |
-                                                   (mpp < 3 ? MSTATUS_MPRV : 0ULL))) |
-                                  (mpie ? MSTATUS_MIE : 0ULL) | MSTATUS_MPIE;
-                    nextMstatus = canonicalizeMstatus(nextMstatus);
-                    nextVirt = (mpp < 3) && mpv;
-                    nextPriv = mpp;
-                } else if (rop == 2) { // SRET
-                    if (isModeVS()) {
-                        uint8_t spp = (nextVsstatus & MSTATUS_SPP) ? 1u : 0u;
-                        bool spie = (nextVsstatus & MSTATUS_SPIE) != 0;
-                        nextVsstatus = (nextVsstatus & ~(MSTATUS_SIE | MSTATUS_SPP)) |
-                                       (spie ? MSTATUS_SIE : 0ULL) | MSTATUS_SPIE;
-                        nextVsstatus = canonicalizeVsstatus(nextVsstatus, nextMenvcfg, nextHenvcfg);
-                        nextVirt = true;
-                        nextPriv = spp;
-                    } else {
-                        uint8_t spp = (nextMstatus & MSTATUS_SPP) ? 1u : 0u;
-                        bool spie = (nextMstatus & MSTATUS_SPIE) != 0;
-                        bool spv  = ((nextHstatus >> 7) & 1u) != 0;
-                        nextMstatus = (nextMstatus & ~(MSTATUS_SIE | MSTATUS_SPP | MSTATUS_MPRV)) |
-                                      (spie ? MSTATUS_SIE : 0ULL) | MSTATUS_SPIE;
-                        nextMstatus = canonicalizeMstatus(nextMstatus);
-                        nextHstatus &= ~(1ULL << 7);
-                        nextVirt = spv;
-                        nextPriv = spp;
-                    }
-                } else if (rop == 3) { // MNRET
-                    uint8_t mnpp = static_cast<uint8_t>((nextMnstatus >> 11) & 0x3u);
-                    bool mnpv = ((nextMnstatus >> 7) & 1u) != 0;
-                    nextMnstatus |= (1ULL << 3); // set NMIE=1
-                    if (mnpp < 3) nextMstatus &= ~MSTATUS_MPRV;
-                    nextVirt = (mnpp < 3) && mnpv;
-                    nextPriv = mnpp;
-                }
+                // MRET/SRET/MNRET state updated in E0 (NewCSR.sv hasLegalMret/Sret/MNret)
 
                 if (!xret) {
                     sFinishValid = true;
@@ -1618,9 +1834,9 @@ public:
         tdata2_reg.write(nextTdata2);
         mcontext_reg.write(nextMcontext);
 
-        pmpcfg0_reg.write(nextPmpcfg0);
-        pmpcfg2_reg.write(nextPmpcfg2);
-        for (size_t i = 0; i < 16; ++i) pmpaddr_regs[i].write(nextPmpaddr[i]);
+        mseccfg_reg.write(nextMseccfg);
+        for (size_t i = 0; i < 4; ++i) pmpcfg_regs[i].write(nextPmpcfg[i]);
+        for (size_t i = 0; i < 32; ++i) pmpaddr_regs[i].write(nextPmpaddr[i]);
         for (size_t i = 0; i < 64; ++i) mcustom_regs[i].write(nextMcustom[i]);
 
         fflags_reg.write(nextFflags);
@@ -1634,9 +1850,9 @@ public:
         satpChanged_reg.write(nextSatpChanged);
         vsatpChanged_reg.write(nextVsatpChanged);
         hgatpChanged_reg.write(nextHgatpChanged);
-        distributeValid_reg.write(nextDistValid);
-        distributeAddr_reg.write(nextDistAddr);
-        distributeData_reg.write(nextDistData);
+        distributedWenLegal_reg.write(nextDistWenLegal);
+        csrToDecode_reg.write(computeCombToDecode());
+        tlbPmm_reg.write(computeCombTlbPmm());
 
         state_reg.write(nextState);
     }
@@ -1711,8 +1927,8 @@ public:
         tdata2_reg.posedge();
         mcontext_reg.posedge();
 
-        pmpcfg0_reg.posedge();
-        pmpcfg2_reg.posedge();
+        mseccfg_reg.posedge();
+        for (auto& r : pmpcfg_regs) r.posedge();
         for (auto& r : pmpaddr_regs) r.posedge();
         for (auto& r : mcustom_regs) r.posedge();
         for (auto& r : mhpmcounter_regs) r.posedge();
@@ -1732,14 +1948,15 @@ public:
         satpChanged_reg.posedge();
         vsatpChanged_reg.posedge();
         hgatpChanged_reg.posedge();
-        distributeValid_reg.posedge();
-        distributeAddr_reg.posedge();
-        distributeData_reg.posedge();
+        distributedWenLegal_reg.posedge();
+        csrToDecode_reg.posedge();
+        tlbPmm_reg.posedge();
 
         robException_delay.posedge();
         robDeqPtr_delay.posedge();
         delayedPcFromXtvec_reg.posedge();
         trapTargetUpdate_reg.posedge();
+        diffArchEvent_reg.posedge();
         heldTrapTarget_reg.posedge();
 
         state_reg.posedge();
@@ -1784,12 +2001,18 @@ public:
         case CsrAddr::SLVPREDCTL:slvpredctl_reg.q = slvpredctl_reg.d = val & 0x1FFULL; break;
         case CsrAddr::SMBLOCKCTL:smblockctl_reg.q = smblockctl_reg.d = val & 0xFFFFFFFFULL; break;
         case CsrAddr::SRNCTL:    srnctl_reg.q = srnctl_reg.d = val & 0x5ULL; break;
-        case CsrAddr::PMPCFG0:   pmpcfg0_reg.q = pmpcfg0_reg.d = val; break;
-        case CsrAddr::PMPCFG2:   pmpcfg2_reg.q = pmpcfg2_reg.d = val; break;
+        case CsrAddr::MENVCFG:   menvcfg_reg.q = menvcfg_reg.d = canonicalizeMenvcfg(val, menvcfg_reg.q); break;
+        case CsrAddr::SENVCFG:   senvcfg_reg.q = senvcfg_reg.d = canonicalizeSenvcfg(val, senvcfg_reg.q); break;
+        case CsrAddr::HENVCFG:   henvcfg_reg.q = henvcfg_reg.d = canonicalizeHenvcfg(val, henvcfg_reg.q); break;
+        case CsrAddr::PMPCFG0:   pmpcfg_regs[0].q = pmpcfg_regs[0].d = val; break;
+        case CsrAddr::PMPCFG2:   pmpcfg_regs[1].q = pmpcfg_regs[1].d = val; break;
+        case CsrAddr::PMPCFG4:   pmpcfg_regs[2].q = pmpcfg_regs[2].d = val; break;
+        case CsrAddr::PMPCFG6:   pmpcfg_regs[3].q = pmpcfg_regs[3].d = val; break;
+        case CsrAddr::MSECCFG:   mseccfg_reg.q = mseccfg_reg.d = val & ((3ULL << 32) | 0x7ULL); break;
         case CsrAddr::VL:        vl_reg.q = vl_reg.d = val; break;
         case CsrAddr::VTYPE:     vtype_reg.q = vtype_reg.d = val; break;
         default:
-            if (addr >= CsrAddr::PMPADDR0 && addr < CsrAddr::PMPADDR0 + 16) {
+            if (addr >= CsrAddr::PMPADDR0 && addr < CsrAddr::PMPADDR0 + 32) {
                 pmpaddr_regs[addr - CsrAddr::PMPADDR0].q =
                 pmpaddr_regs[addr - CsrAddr::PMPADDR0].d = val & ((1ULL << 46) - 1ULL);
             } else if (addr >= 0x7C0u && addr <= 0x7FFu) {
@@ -1797,10 +2020,14 @@ public:
             }
             break;
         }
+        csrToDecode_reg.q = csrToDecode_reg.d = computeCombToDecode();
+        tlbPmm_reg.q = tlbPmm_reg.d = computeCombTlbPmm();
     }
 
     void setPrivModeDirect(PrivMode m) noexcept {
         priv_reg.q = priv_reg.d = static_cast<uint8_t>(m);
+        csrToDecode_reg.q = csrToDecode_reg.d = computeCombToDecode();
+        tlbPmm_reg.q = tlbPmm_reg.d = computeCombTlbPmm();
     }
 
     [[nodiscard]] PrivMode getPrivMode() const noexcept {
@@ -1840,6 +2067,23 @@ public:
         s.mie      = mie_reg.read();
         s.mscratch = mscratch_reg.read();
         s.sscratch = sscratch_reg.read();
+        s.htval    = htval_reg.read();
+        s.vstval   = vstval_reg.read();
+        s.archEventValid  = trapTargetUpdate_reg.read();
+        s.archIsInterrupt = diffArchEvent_reg.read().isInterrupt;
+        s.archCauseNo     = diffArchEvent_reg.read().causeNo;
+        s.archIrToHS      = diffArchEvent_reg.read().irToHS;
+        s.archIrToVS      = diffArchEvent_reg.read().irToVS;
+        s.platformIRPMeip = io_extIntr.meip;
+        s.platformIRPMtip = io_extIntr.mtip;
+        s.platformIRPMsip = io_extIntr.msip;
+        s.platformIRPSeip = io_extIntr.seip;
+        const bool stce   = ((menvcfg_reg.read() >> 63) & 1u) != 0;
+        const bool vstce  = stce && (((henvcfg_reg.read() >> 63) & 1u) != 0);
+        s.platformIRPStip  = stce && (clintTime_reg.read() >= stimecmp_reg.read());
+        s.platformIRPVseip = false;
+        s.platformIRPVstip = vstce && ((clintTime_reg.read() + htimedelta_reg.read()) >= vstimecmp_reg.read());
+        s.localCounterOverflowInterruptReq = ((mip_reg.read() >> 13) & 1u) != 0;
         s.mideleg  = mideleg_reg.read();
         s.medeleg  = medeleg_reg.read();
         s.fcsr     = readCsr(CsrAddr::FCSR);
@@ -1856,8 +2100,8 @@ public:
         s.mnepc    = mnepc_reg.read();
         s.mncause  = mncause_reg.read();
         s.mnscratch = mnscratch_reg.read();
-        s.pmpcfg[0] = pmpcfg0_reg.read();
-        s.pmpcfg[2] = pmpcfg2_reg.read();
+        s.pmpcfg[0] = pmpcfg_regs[0].read();
+        s.pmpcfg[2] = pmpcfg_regs[1].read();
         for (size_t i = 0; i < 16; ++i) {
             s.pmpaddr[i] = pmpaddr_regs[i].read();
         }

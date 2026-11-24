@@ -46,19 +46,25 @@ struct CohTransition {
 };
 
 inline bool isAmoCasCmd(uint8_t cmd) {
-    return cmd >= MemOpCmd::M_XA_CASQ && cmd <= MemOpCmd::M_XA_CASB;
+    return cmd == MemOpCmd::M_XA_CASQ ||
+           (cmd >= MemOpCmd::M_XA_CASW && cmd <= MemOpCmd::M_XA_CASB);
+}
+
+inline bool isAmoArithOrSwapCmd(uint8_t cmd) {
+    return cmd == MemOpCmd::M_XA_SWAP ||
+           (cmd >= MemOpCmd::M_XA_ADD && cmd <= MemOpCmd::M_XA_MAXU);
 }
 
 inline bool isWriteIntentCmd(uint8_t cmd) {
     return cmd == MemOpCmd::M_XWR || cmd == MemOpCmd::M_PWR ||
            cmd == MemOpCmd::M_PFW || cmd == MemOpCmd::M_XLR ||
-           cmd == MemOpCmd::M_XSC || (cmd >= MemOpCmd::M_XA_SWAP && cmd <= MemOpCmd::M_XA_MAXU) ||
+           cmd == MemOpCmd::M_XSC || isAmoArithOrSwapCmd(cmd) ||
            isAmoCasCmd(cmd);
 }
 
 inline bool isDirtyOnHitCmd(uint8_t cmd) {
     return cmd == MemOpCmd::M_XWR || cmd == MemOpCmd::M_PWR ||
-           cmd == MemOpCmd::M_XSC || (cmd >= MemOpCmd::M_XA_SWAP && cmd <= MemOpCmd::M_XA_MAXU) ||
+           cmd == MemOpCmd::M_XSC || isAmoArithOrSwapCmd(cmd) ||
            isAmoCasCmd(cmd);
 }
 
@@ -329,7 +335,7 @@ public:
     static constexpr uint8_t LOAD_SOURCE            = 0;
     static constexpr uint8_t STORE_SOURCE           = 1;
     static constexpr uint8_t AMO_SOURCE             = 2;
-    static constexpr uint8_t DCACHE_PREFETCH_SOURCE = 2;
+    static constexpr uint8_t DCACHE_PREFETCH_SOURCE = 3;
 
     // Indexing & Aliasing (modeId = 1 in DefaultConfig)
     static uint8_t hashBitPairs(uint64_t addr) {
@@ -422,6 +428,16 @@ public:
         uint64_t sms_agt_evict_vaddr = 0;
         bool     mshrFull         = false;
         bool     mshr_store_empty = true;
+
+        // CMO (Zicbom) interface from LSQ (MemBlock.scala:988-989, MissQueue.scala:1797-1806)
+        bool     cmo_req_valid    = false;
+        bool     cmo_req_ready    = false;
+        uint8_t  cmo_req_opcode   = 0;
+        uint64_t cmo_req_address  = 0;
+        bool     cmo_resp_valid   = false;
+        bool     cmo_resp_ready   = false;
+        bool     cmo_resp_denied  = false;
+        bool     cmo_resp_corrupt = false;
 
         // Outer TileLink ports (after l1d_to_l2_buffer Queue2 per channel, matching VMemBlock dcache_client_0/1)
         std::array<DCacheTLChannelIO, NChannels> tl_out = {};
@@ -751,6 +767,20 @@ private:
     bool mp_s3_fire_next_ = false;
     std::array<L2ToL1HintBundle, NChannels> l2_hint_reg_{}, l2_hint_next_{};
     bool mp_s2_no_data_waited_reg_ = false, mp_s2_no_data_waited_next_ = false;
+
+    // WritebackQueue Channel-C TLArbiter.lowest multi-beat packet lock (WritebackQueue.sv:530-565, 990-1066)
+    std::array<bool, NChannels>     wbq_c_beats_left_{}, wbq_c_beats_left_next_{};
+    std::array<uint32_t, NChannels> wbq_c_state_oh_{},   wbq_c_state_oh_next_{};
+
+    // MissQueue CMOUnit (CMOUnit.sv:64-215)
+    uint8_t  cmo_state_ = 0, cmo_state_next_ = 0; // 0=s_idle, 1=s_sreq, 2=s_wresp, 3=s_lsq_resp
+    uint8_t  cmo_req_opcode_ = 0, cmo_req_opcode_next_ = 0;
+    uint64_t cmo_req_address_ = 0, cmo_req_address_next_ = 0;
+    bool     cmo_denied_ = false, cmo_denied_next_ = false;
+    bool     cmo_corrupt_ = false, cmo_corrupt_next_ = false;
+    bool     cmo_no_pending_ = true, cmo_no_pending_next_ = true;
+    bool     cmo_chan_sel_reg_ = false, cmo_chan_sel_reg_next_ = false;
+    bool     cmo_wfi_safe_reg_ = false, cmo_wfi_safe_reg_next_ = false;
 };
 
 } // namespace gem5::kmhv3

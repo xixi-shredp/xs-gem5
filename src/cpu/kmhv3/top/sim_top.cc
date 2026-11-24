@@ -258,6 +258,9 @@ void XSCore::wireBackendAndMemToCtrl() {
     cb.io_fromCSR_toDecode.illegalInst_wfi         = be.csrToDecode.illegalInst_wfi;
     cb.io_fromCSR_toDecode.illegalInst_wrs_nto     = be.csrToDecode.illegalInst_wrs_nto;
     cb.io_fromCSR_toDecode.illegalInst_frm         = be.csrToDecode.illegalInst_frm;
+    cb.io_fromCSR_toDecode.illegalInst_cboZ        = be.csrToDecode.illegalInst_cboZ;
+    cb.io_fromCSR_toDecode.illegalInst_cboCF       = be.csrToDecode.illegalInst_cboCF;
+    cb.io_fromCSR_toDecode.illegalInst_cboI        = be.csrToDecode.illegalInst_cboI;
     cb.io_fromCSR_toDecode.virtualInst_sfenceVMA   = be.csrToDecode.virtualInst_sfenceVMA;
     cb.io_fromCSR_toDecode.virtualInst_sfencePart  = be.csrToDecode.virtualInst_sfencePart;
     cb.io_fromCSR_toDecode.virtualInst_hfence      = be.csrToDecode.virtualInst_hfence;
@@ -742,6 +745,11 @@ void XSCore::wireCtrlAndBackendToMem() {
     mb.tlbCsr.priv_spvp         = be.tlbCsr.priv_spvp;
     mb.tlbCsr.priv_imode        = be.tlbCsr.priv_imode;
     mb.tlbCsr.priv_dmode        = be.tlbCsr.priv_dmode;
+    mb.tlbCsr.pmm_mseccfg       = be.tlbCsr.pmm_mseccfg;
+    mb.tlbCsr.pmm_menvcfg       = be.tlbCsr.pmm_menvcfg;
+    mb.tlbCsr.pmm_henvcfg       = be.tlbCsr.pmm_henvcfg;
+    mb.tlbCsr.pmm_hstatus       = be.tlbCsr.pmm_hstatus;
+    mb.tlbCsr.pmm_senvcfg       = be.tlbCsr.pmm_senvcfg;
 
     mb.csrCtrl.l1I_pf_enable                    = be.customCtrl.l1I_pf_enable;
     mb.csrCtrl.l2_pf_enable                     = be.customCtrl.l2_pf_enable;
@@ -1249,6 +1257,8 @@ void XSTile::reset() {
         xbar5_d_beats_left[s].reset();
         xbar5_d_locked_src[s].reset();
     }
+    xbar5_b_mask[0] = Reg<uint8_t>{0x3u};
+    xbar5_b_mask[1] = Reg<uint8_t>{0x3u};
     xbar5_d_mask[0] = Reg<uint8_t>{0x3u};
     xbar5_d_mask[1] = Reg<uint8_t>{0x3u};
     xbar5_d_mask[2] = Reg<uint8_t>{0xFu};
@@ -1368,16 +1378,18 @@ void XSTile::evalComb(bool tile_reset) {
     core->io_l2_tlb_req.req_vaddr      = l2_cache->l2_tlb_req.req_vaddr;
     core->io_l2_tlb_req.req_isPrefetch = l2_cache->l2_tlb_req.req_isPrefetch;
 
-    // TLXbar_5 Channel B (Probe: Slice 0/2 -> dcache_0, Slice 1/3 -> dcache_1)
+    // TLXbar_5 Channel B (1:1 TLXbar_5.sv readys_mask_4 / readys_mask_6 2-way RR: Slice 0/2 -> dcache_0, Slice 1/3 -> dcache_1)
     std::array<bool, 4> slice_b_deq_ready{false, false, false, false};
+    std::array<int, 2> b_win_rel{-1, -1};
     for (size_t ch = 0; ch < 2; ++ch) {
         size_t s0 = ch;
         size_t s1 = ch + 2;
-        bool v0 = slice_buf_b[s0].deqValid();
-        bool v1 = slice_buf_b[s1].deqValid();
-        mb.dcache_tl[ch].b_valid = v0 || v1;
-        if (v0 || v1) {
-            size_t pick = v0 ? s0 : s1;
+        std::array<bool, 2> b_req{slice_buf_b[s0].deqValid(), slice_buf_b[s1].deqValid()};
+        int w = rrSelectLowestFirst<2>(b_req, xbar5_b_mask[ch].read());
+        b_win_rel[ch] = w;
+        mb.dcache_tl[ch].b_valid = (w >= 0);
+        if (w >= 0) {
+            size_t pick = (w == 0) ? s0 : s1;
             const auto& bb = slice_buf_b[pick].deqBits();
             mb.dcache_tl[ch].b_bits.opcode  = bb.opcode;
             mb.dcache_tl[ch].b_bits.param   = bb.param;
@@ -1692,6 +1704,10 @@ void XSTile::evalComb(bool tile_reset) {
         }
     }
 
+    for (size_t ch = 0; ch < 2; ++ch) {
+        bool b_fire = (b_win_rel[ch] >= 0) && mb.dcache_tl[ch].b_ready;
+        xbar5_b_mask[ch].write(b_fire ? rrUpdateMask<2>(b_win_rel[ch]) : xbar5_b_mask[ch].read());
+    }
     for (size_t s = 0; s < 4; ++s) {
         size_t ch = s & 1u;
         const auto& tl = l2_cache->tl_in[s];
@@ -1865,6 +1881,8 @@ void XSTile::posedge(bool tile_reset) {
         }
     }
     if (tile_reset) {
+        xbar5_b_mask[0] = Reg<uint8_t>{0x3u};
+        xbar5_b_mask[1] = Reg<uint8_t>{0x3u};
         xbar5_d_mask[0] = Reg<uint8_t>{0x3u};
         xbar5_d_mask[1] = Reg<uint8_t>{0x3u};
         xbar5_d_mask[2] = Reg<uint8_t>{0xFu};
@@ -1875,6 +1893,7 @@ void XSTile::posedge(bool tile_reset) {
         reset_vec_delay.reset(DefaultConfigParams::FlashResetVector);
         tile_intr_buf.reset();
     } else {
+        for (auto& m : xbar5_b_mask) m.posedge();
         for (auto& m : xbar5_d_mask) m.posedge();
         xbar6_a_mask.posedge();
         clint_time_valid_reg.posedge();
@@ -2283,6 +2302,19 @@ SimTop::StepSummary SimTop::stepCycle() {
         trace_delayer[1] = trace_delayer[0];
         trace_delayer[0] = TraceDelayerStage{};
 
+        // Sync DiffCMOInvalEvent (NewStoreQueue.scala:1330-1333) to NEMU when cbo.inval retires in SQ
+        const auto& lsq_io = core->getMemBlock()->getLSQ()->io;
+        if (difftest_enabled && difftest_synced && lsq_io.cmo_inval_event_valid &&
+            difftest.memcpy && getRam() && getRam()->getRawPtr()) {
+            const uint64_t line_pa = lsq_io.cmo_inval_event_paddr & ~63ULL;
+            if (line_pa >= AXI4RAM::DefaultBaseAddr) {
+                const uint64_t off = line_pa - AXI4RAM::DefaultBaseAddr;
+                if (off + 64ULL <= getRam()->getCapacity()) {
+                    difftest.memcpy(line_pa, getRam()->getRawPtr() + off, 64ULL, true);
+                }
+            }
+        }
+
         // 2. Advance 1-cycle registered instrCnt (Rob.scala:1261-1269 isCommitReg)
         retired_insts += prev_commit_retire_cnt;
         sum.committed = prev_commit_retire_cnt;
@@ -2332,31 +2364,59 @@ SimTop::StepSummary SimTop::stepCycle() {
             }
         }
 
-        // Handle 3-cycle delayed DiffArchEvent sync with NEMU Difftest (matches NewCSR.scala:1665 & traps.cpp:81-106)
-        if (difftest_enabled && difftest_synced && arch_event_delay[2].valid) {
-            const auto& ae = arch_event_delay[2];
-            if (ae.is_interrupt) {
+        // Handle 1:1 NewCSR DiffArchEvent sync with NEMU Difftest (NewCSR.scala:1674-1683 & traps.cpp:66-106)
+        const auto cur_cs = be->getDifftestCSRState();
+        const uint32_t cur_ip_mask =
+            (cur_cs.platformIRPMeip ? (1u << 0) : 0u) |
+            (cur_cs.platformIRPMtip ? (1u << 1) : 0u) |
+            (cur_cs.platformIRPMsip ? (1u << 2) : 0u) |
+            (cur_cs.platformIRPSeip ? (1u << 3) : 0u) |
+            (cur_cs.platformIRPStip ? (1u << 4) : 0u) |
+            (cur_cs.platformIRPVseip ? (1u << 5) : 0u) |
+            (cur_cs.platformIRPVstip ? (1u << 6) : 0u) |
+            (cur_cs.localCounterOverflowInterruptReq ? (1u << 7) : 0u);
+        if (difftest_enabled && difftest_synced && difftest.non_reg_interrupt_pending &&
+            cur_ip_mask != prev_non_reg_ip_mask) {
+            prev_non_reg_ip_mask = cur_ip_mask;
+            struct NonRegInterruptPending {
+                bool platformIRPMeip;
+                bool platformIRPMtip;
+                bool platformIRPMsip;
+                bool platformIRPSeip;
+                bool platformIRPStip;
+                bool platformIRPVseip;
+                bool platformIRPVstip;
+                bool fromAIAMeip;
+                bool fromAIASeip;
+                bool localCounterOverflowInterruptReq;
+            } ip{
+                cur_cs.platformIRPMeip,
+                cur_cs.platformIRPMtip,
+                cur_cs.platformIRPMsip,
+                cur_cs.platformIRPSeip,
+                cur_cs.platformIRPStip,
+                cur_cs.platformIRPVseip,
+                cur_cs.platformIRPVstip,
+                false,
+                false,
+                cur_cs.localCounterOverflowInterruptReq
+            };
+            difftest.non_reg_interrupt_pending(&ip);
+        }
+        if (difftest_enabled && difftest_synced && cur_cs.archEventValid) {
+            if (cur_cs.archIsInterrupt) {
+                if (difftest.interrupt_delegate) {
+                    struct InterruptDelegate {
+                        bool irToHS;
+                        bool irToVS;
+                    } deleg{cur_cs.archIrToHS, cur_cs.archIrToVS};
+                    difftest.interrupt_delegate(&deleg);
+                }
                 if (difftest.raise_intr) {
-                    uint64_t intr_no = 0;
-                    static constexpr std::array<uint8_t, 12> kIntrPrio = {11, 3, 7, 9, 1, 5, 12, 10, 2, 6, 13, 0};
-                    for (uint8_t b : kIntrPrio) {
-                        if ((ae.exception_vec >> b) & 1u) { intr_no = (1ULL << 63) | b; break; }
-                    }
-                    if (intr_no == 0) {
-                        for (uint32_t b = 0; b < 32; ++b) {
-                            if ((ae.exception_vec >> b) & 1u) { intr_no = (1ULL << 63) | b; break; }
-                        }
-                    }
-                    difftest.raise_intr(intr_no);
+                    difftest.raise_intr((1ULL << 63) | cur_cs.archCauseNo);
                 }
             } else {
-                uint64_t cause = 0;
-                static constexpr std::array<uint8_t, 18> kExcpPrio = {
-                    3, 12, 1, 2, 0, 8, 9, 10, 11, 20, 22, 4, 6, 13, 15, 5, 7, 21
-                };
-                for (uint8_t c : kExcpPrio) {
-                    if ((ae.exception_vec >> c) & 1u) { cause = c; break; }
-                }
+                const uint64_t cause = cur_cs.archCauseNo;
                 const bool use_guide = (cause == 12 || cause == 13 || cause == 15 ||
                                         cause == 19 || cause == 20 || cause == 21 || cause == 23);
                 if (use_guide && difftest.guided_exec) {
@@ -2371,11 +2431,12 @@ SimTop::StepSummary SimTop::stepCycle() {
                         bool force_set_jump_target;
                         uint64_t jump_target;
                     } guide{};
-                    const auto cs = be->getDifftestCSRState();
                     guide.force_raise_exception = true;
                     guide.exception_num         = cause;
-                    guide.mtval                 = cs.mtval;
-                    guide.stval                 = cs.stval;
+                    guide.mtval                 = cur_cs.mtval;
+                    guide.stval                 = cur_cs.stval;
+                    guide.htval                 = cur_cs.htval;
+                    guide.vstval                = cur_cs.vstval;
                     guide.force_set_jump_target = false;
                     difftest.guided_exec(&guide);
                 } else if (difftest.step) {
@@ -2383,16 +2444,6 @@ SimTop::StepSummary SimTop::stepCycle() {
                 }
             }
         }
-        arch_event_delay[2] = arch_event_delay[1];
-        arch_event_delay[1] = arch_event_delay[0];
-        arch_event_delay[0] = PendingArchEvent{};
-        bool cur_excp_valid = cb->io_robio_exception.valid;
-        if (cur_excp_valid && !prev_rob_excp_valid) {
-            arch_event_delay[0] = PendingArchEvent{
-                true, cb->io_robio_exception.isInterrupt, cb->io_robio_exception.exceptionVec
-            };
-        }
-        prev_rob_excp_valid = cur_excp_valid;
 
         // Inspect ROB commit slots (matches Rob.scala:1744-1790 & tools/emu_tracer.cc)
         if (!pending_trap.valid && rob->io_commits.isCommit) {
@@ -2678,6 +2729,8 @@ bool SimTop::initDifftest(const std::string& ref_so) {
     difftest.csrcpy     = reinterpret_cast<void (*)(void*, bool)>(dlsym(handle, "difftest_csrcpy"));
     difftest.memcpy     = reinterpret_cast<void (*)(uint64_t, void*, size_t, bool)>(dlsym(handle, "difftest_memcpy"));
     difftest.raise_intr  = reinterpret_cast<void (*)(uint64_t)>(dlsym(handle, "difftest_raise_intr"));
+    difftest.interrupt_delegate = reinterpret_cast<void (*)(void*)>(dlsym(handle, "difftest_interrupt_delegate"));
+    difftest.non_reg_interrupt_pending = reinterpret_cast<void (*)(void*)>(dlsym(handle, "difftest_non_reg_interrupt_pending"));
     difftest.guided_exec = reinterpret_cast<void (*)(void*)>(dlsym(handle, "difftest_guided_exec"));
     difftest.load_flash  = reinterpret_cast<void (*)(const char*, size_t)>(dlsym(handle, "difftest_load_flash"));
     difftest.set_ramsize = reinterpret_cast<void (*)(size_t)>(dlsym(handle, "difftest_set_ramsize"));

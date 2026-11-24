@@ -322,13 +322,14 @@ public:
                     r.robIdx     = robIdx;
                     r.ftqIdx     = ftqIdx;
                     r.ftqOffset  = ftqOffset;
-                    r.isRVC      = isRVC;
+                    // JumpUnit.scala:49-62: redirect := 0.U.asTypeOf(redirect); isRVC and canTrain remain 0.U
+                    r.isRVC      = false;
                     r.pc         = ftqStartPc50 & ((1ULL << 50) - 1ULL);
                     r.target     = target64 & ((1ULL << 51) - 1ULL);
                     r.fullTarget = target64;
                     r.taken      = true;
                     r.isMisPred  = needRedirect;
-                    r.canTrain   = needTrain;
+                    r.canTrain   = false;
                     r.branchType = brType;
                     r.rasAction  = rasAction & 0x3u;
                     r.backendIAF = iaf;
@@ -376,13 +377,14 @@ public:
             r.robIdx     = robIdx;
             r.ftqIdx     = ftqIdx;
             r.ftqOffset  = ftqOffset;
-            r.isRVC      = isRVC;
+            // BranchUnit.scala:61-76: redirect.bits := 0.U.asTypeOf(...); isRVC and canTrain remain 0.U
+            r.isRVC      = false;
             r.pc         = ftqStartPc50 & ((1ULL << 50) - 1ULL);
             r.target     = target64 & ((1ULL << 51) - 1ULL);
             r.fullTarget = target64;
             r.taken      = taken;
             r.isMisPred  = true;
-            r.canTrain   = true;
+            r.canTrain   = false;
             r.branchType = 1u;
             r.rasAction  = 0u;
             r.debugIsCtrl = true;
@@ -1661,92 +1663,562 @@ public:
 
 class FdivSqrtFu : public XSModule {
 public:
-    enum class State : uint8_t { Idle = 0, Pre = 1, Iter = 2, Post = 3, Finish = 4 };
-
-private:
-    bool in_reset = true;
-    Reg<State> state_reg{State::Idle};
-    RegEnable<uint8_t> remCycles_reg{0};
-    RegEnable<ExuOutputBundle> out_reg{};
-
-public:
     Valid<RedirectBundle> io_flush{};
     Decoupled<ExuInputBundle> io_in{};
     Decoupled<ExuOutputBundle> io_out{};
     uint8_t io_fpuFmt = 0; // 1=H, 2=S, 3=D, 0=legacy fallback
     uint8_t io_fpuRm = 0;
     uint8_t io_csrFrm = 0;
+    bool io_fpuWflags = false;
+    bool io_wakeupSuccess = true;
     bool io_outValidAhead3Cycle = false;
 
+private:
+    bool in_reset = true;
+    bool lastFlush_i = false;
+
+    // FDivSqrt wrapper ctrl latch (FDivSqrt.sv:147-166)
+    RegEnable<DynInstUop> outCtrl_uop_reg{};
+    RegEnable<uint8_t> outCtrl_fmt_reg{3};
+
+    // FloatDividerR64 state (FloatDivider.scala:145-210)
+    // fsm_q bits: 0=PRE_0, 1=PRE_1, 2=PRE_2, 3=ITER, 4=POST_0, 5=POST_1
+    Reg<uint8_t> div_fsm_q{0x01};
+    Reg<bool> div_wakeupSuccessReg{true};
+    Reg<uint8_t> div_outValidBlock{0};
+    Reg<uint8_t> div_iter_num_q{0};
+    Reg<uint8_t> div_fmt_onehot_q{0};
+    Reg<uint16_t> div_out_exp_diff_q{0};
+    Reg<bool> div_a_lt_b_shifted_q{false};
+    Reg<uint64_t> div_res_q{0};
+    Reg<uint8_t> div_fflags_q{0};
+
+    // fpsqrt_r16 state (fpsqrt_r16.scala:60-725)
+    // fsm_q bits: 0=PRE_0, 1=PRE_1, 2=ITER, 3=POST_0
+    Reg<uint8_t> sqrt_fsm_q{0x01};
+    Reg<bool> sqrt_wakeupSuccessReg{true};
+    Reg<uint8_t> sqrt_outValidBlock{0};
+    Reg<uint8_t> sqrt_iter_num_q{0};
+    Reg<uint8_t> sqrt_fmt_q{0};
+    Reg<uint64_t> sqrt_res_q{0};
+    Reg<uint8_t> sqrt_fflags_q{0};
+
+    static uint8_t lzd53(uint64_t frac52) noexcept {
+        // ShiftLeftPriorityWithLZDResult(53) with io_src = {1'b0, frac52[51:0]}
+        if (frac52 == 0ULL) return 53u;
+        // frac52 != 0: top bit is at most 51; __builtin_clzll on 64-bit puts bit 51 at clz = 12 -> lzd = 1
+        return static_cast<uint8_t>(__builtin_clzll(frac52) - 11);
+    }
+
+    static bool roundNeedInc(uint8_t rm, bool sign, bool lsb, bool roundBit, bool stickyBit) noexcept {
+        switch (rm & 0x7u) {
+            case 0u: return roundBit && (stickyBit || lsb); // RNE
+            case 1u: return false;                          // RTZ
+            case 2u: return sign && (roundBit || stickyBit);// RDN
+            case 3u: return (!sign) && (roundBit || stickyBit); // RUP
+            case 4u: return roundBit;                       // RMM
+            default: return false;
+        }
+    }
+
+    struct FpUnpacked {
+        bool sign = false;
+        int32_t exp = 0;       // unbiased normalized exponent
+        uint64_t sig = 0;      // normalized significand with hidden 1 at bit Fbits (10, 23, or 52)
+        uint64_t rawFrac52 = 0;// aligned to [51:0] as in FloatDividerR64
+        uint16_t rawExp = 0;
+        bool expIsZero = false;
+        bool expIsMax = false;
+        bool isZero = false;
+        bool isInf = false;
+        bool isQNaN = false;
+        bool isSNaN = false;
+        bool isNaN = false;
+    };
+
+    static FpUnpacked unpack(uint64_t raw, uint8_t fmt, bool isCanonNaN) noexcept {
+        FpUnpacked u{};
+        const int fbits = (fmt == 1u) ? 10 : (fmt == 2u) ? 23 : 52;
+        const int ebits = (fmt == 1u) ? 5  : (fmt == 2u) ? 8  : 11;
+        const int bias  = (1 << (ebits - 1)) - 1;
+        const uint16_t emax = static_cast<uint16_t>((1u << ebits) - 1u);
+
+        uint64_t v = (fmt == 1u) ? (raw & 0xFFFFULL)
+                   : (fmt == 2u) ? (raw & 0xFFFFFFFFULL)
+                   : raw;
+        u.sign = ((v >> (fbits + ebits)) & 1ULL) != 0;
+        u.rawExp = static_cast<uint16_t>((v >> fbits) & emax);
+        uint64_t frac = v & ((1ULL << fbits) - 1ULL);
+        u.rawFrac52 = frac << (52 - fbits);
+        u.expIsZero = (u.rawExp == 0u);
+        u.expIsMax  = (u.rawExp == emax);
+        bool fracZero = (frac == 0ULL);
+        bool qbit = ((frac >> (fbits - 1)) & 1ULL) != 0;
+
+        u.isZero = (!isCanonNaN) && u.expIsZero && fracZero;
+        u.isInf  = (!isCanonNaN) && u.expIsMax && fracZero;
+        u.isQNaN = isCanonNaN || (u.expIsMax && qbit);
+        u.isSNaN = (!isCanonNaN) && u.expIsMax && (!qbit) && (!fracZero);
+        u.isNaN  = u.isQNaN || u.isSNaN;
+
+        if (!u.isZero && !u.isInf && !u.isNaN) {
+            if (u.expIsZero) {
+                int lz = __builtin_clzll(frac) - (63 - fbits); // >= 1
+                u.sig = frac << lz;
+                u.exp = 1 - bias - lz;
+            } else {
+                u.sig = (1ULL << fbits) | frac;
+                u.exp = static_cast<int32_t>(u.rawExp) - bias;
+            }
+        }
+        return u;
+    }
+
+    static uint64_t boxRes(uint64_t bits, uint8_t fmt) noexcept {
+        if (fmt == 1u) return 0xFFFFFFFFFFFF0000ULL | (bits & 0xFFFFULL);
+        if (fmt == 2u) return 0xFFFFFFFF00000000ULL | (bits & 0xFFFFFFFFULL);
+        return bits;
+    }
+
+    static uint64_t evalDivVal(uint64_t rawA, uint64_t rawB, uint8_t fmt, uint8_t rm,
+                               bool aCanonNaN, bool bCanonNaN, uint8_t& fflags) noexcept {
+        fflags = 0;
+        const int fbits = (fmt == 1u) ? 10 : (fmt == 2u) ? 23 : 52;
+        const int ebits = (fmt == 1u) ? 5  : (fmt == 2u) ? 8  : 11;
+        const int bias  = (1 << (ebits - 1)) - 1;
+        const int emax  = (1 << ebits) - 1;
+        const uint64_t qnan = (static_cast<uint64_t>(emax) << fbits) | (1ULL << (fbits - 1));
+
+        FpUnpacked a = unpack(rawA, fmt, aCanonNaN);
+        FpUnpacked b = unpack(rawB, fmt, bCanonNaN);
+        bool outSign = a.sign ^ b.sign;
+
+        bool opInvalid = (a.isInf && b.isInf) || (a.isZero && b.isZero) || a.isSNaN || b.isSNaN;
+        if (a.isNaN || b.isNaN || opInvalid) {
+            if (opInvalid) fflags |= 0x10u; // NV
+            return boxRes(qnan, fmt);       // FloatDivider.scala:352 out_sign_d = 0 on NaN
+        }
+        if (a.isInf || b.isZero) {
+            if (!a.isInf && b.isZero) fflags |= 0x08u; // DZ
+            return boxRes((static_cast<uint64_t>(outSign) << (fbits + ebits)) | (static_cast<uint64_t>(emax) << fbits), fmt);
+        }
+        if (a.isZero || b.isInf) {
+            return boxRes(static_cast<uint64_t>(outSign) << (fbits + ebits), fmt);
+        }
+
+        // Exact quotient: a.sig, b.sig in [2^fbits, 2^(fbits+1) - 1]
+        int32_t resExp = a.exp - b.exp;
+        __uint128_t num = static_cast<__uint128_t>(a.sig);
+        if (a.sig < b.sig) {
+            num <<= 1;
+            resExp -= 1;
+        }
+        // Shift num left by (fbits + 2) so q has hidden 1 at bit (fbits + 2), guard at bit 2, round at bit 1
+        num <<= (fbits + 2);
+        __uint128_t den = static_cast<__uint128_t>(b.sig);
+        uint64_t q = static_cast<uint64_t>(num / den); // in [2^(fbits+2), 2^(fbits+3)-1]
+        bool remNz = (num % den) != 0;
+
+        int32_t biasedExp = resExp + bias;
+        if (biasedExp >= emax) {
+            // Normal rounding couldn't reduce exponent; check overflow
+            fflags |= 0x04u | 0x01u; // OF | NX
+            bool ovfToInf = (rm == 0u) || (rm == 4u) || (rm == 3u && !outSign) || (rm == 2u && outSign);
+            uint64_t expOut = ovfToInf ? static_cast<uint64_t>(emax) : static_cast<uint64_t>(emax - 1);
+            uint64_t fracOut = ovfToInf ? 0ULL : ((1ULL << fbits) - 1ULL);
+            return boxRes((static_cast<uint64_t>(outSign) << (fbits + ebits)) | (expOut << fbits) | fracOut, fmt);
+        }
+
+        if (biasedExp >= 1) {
+            bool lsb = ((q >> 2) & 1ULL) != 0;
+            bool rb  = ((q >> 1) & 1ULL) != 0;
+            bool sb  = ((q & 1ULL) != 0) || remNz;
+            uint64_t sigOut = q >> 2; // (fbits + 1) bits
+            if (roundNeedInc(rm, outSign, lsb, rb, sb)) {
+                sigOut += 1ULL;
+                if (sigOut >= (1ULL << (fbits + 1))) {
+                    sigOut >>= 1;
+                    biasedExp += 1;
+                }
+            }
+            if (rb || sb) fflags |= 0x01u; // NX
+            if (biasedExp >= emax) {
+                fflags |= 0x04u | 0x01u;
+                bool ovfToInf = (rm == 0u) || (rm == 4u) || (rm == 3u && !outSign) || (rm == 2u && outSign);
+                uint64_t expOut = ovfToInf ? static_cast<uint64_t>(emax) : static_cast<uint64_t>(emax - 1);
+                uint64_t fracOut = ovfToInf ? 0ULL : ((1ULL << fbits) - 1ULL);
+                return boxRes((static_cast<uint64_t>(outSign) << (fbits + ebits)) | (expOut << fbits) | fracOut, fmt);
+            }
+            uint64_t fracOut = sigOut & ((1ULL << fbits) - 1ULL);
+            return boxRes((static_cast<uint64_t>(outSign) << (fbits + ebits)) |
+                          (static_cast<uint64_t>(biasedExp) << fbits) | fracOut, fmt);
+        }
+
+        // Subnormal / underflow: shift right by (1 - biasedExp)
+        int32_t rsh = 1 - biasedExp; // >= 1
+        // Compute RISC-V tininess AFTER rounding (exact unrounded value shifted as if unbounded exponent at emin = 1 - bias:
+        // tininess-after-rounding is false iff unrounded value * 2^(bias - 1 + fbits) rounds to >= 2^fbits!)
+        // Wait: check FloatDividerR64.sv:280-295 exact UF formula!
+        uint64_t qSub = 0;
+        bool rb = false;
+        bool sb = remNz;
+        if (rsh < 62) {
+            uint64_t lostMask = (1ULL << rsh) - 1ULL;
+            if ((q & lostMask) != 0ULL) sb = true;
+            // After shifting q right by rsh: bit 2 is subnormal LSB, bit 1 is round, bit 0 goes into sticky
+            uint64_t qShifted = q >> rsh;
+            if ((qShifted & 1ULL) != 0ULL) sb = true;
+            rb = ((qShifted >> 1) & 1ULL) != 0;
+            qSub = qShifted >> 2;
+        } else {
+            if (q != 0ULL) sb = true;
+            rb = false;
+            qSub = 0ULL;
+        }
+        bool lsb = (qSub & 1ULL) != 0;
+        bool inexact = rb || sb;
+        uint64_t sigOut = qSub;
+        if (roundNeedInc(rm, outSign, lsb, rb, sb)) {
+            sigOut += 1ULL;
+        }
+
+        // Check tininess-after-rounding: if rsh == 1, check if rounding at normal precision (unshifted by 1, i.e., bit 2 is guard?
+        // Actually in IEEE-754 tininess-after-rounding, when biasedExp == 0 (rsh == 1), q has hidden 1 at bit (fbits+2);
+        // shifted by rsh=1, hidden 1 is at bit (fbits+1), so q >> 2 has bit (fbits-1) = 1. For it to become >= 2^fbits with unbounded
+        // exponent (1 extra bit of precision, i.e. rounding q at bit 2 instead of bit 3!), q is [2^(fbits+2)..2^(fbits+3)-1]:
+        // rounding at bit 2 gives >= 2^(fbits+3) iff all bits [fbits+2 : 2] are 1 AND unbounded roundNeedInc is true!
+        bool tinyAfterRound = true;
+        if (sigOut >= (1ULL << fbits)) {
+            tinyAfterRound = false;
+        } else if (rsh == 1) {
+            bool allOnes = ((q >> 2) == ((2ULL << fbits) - 1ULL));
+            if (allOnes) {
+                bool uLsb = true;
+                bool uRb  = ((q >> 1) & 1ULL) != 0;
+                bool uSb  = ((q & 1ULL) != 0) || remNz;
+                if (roundNeedInc(rm, outSign, uLsb, uRb, uSb)) {
+                    tinyAfterRound = false;
+                }
+            }
+        }
+
+        if (inexact) {
+            fflags |= 0x01u;
+            if (tinyAfterRound) fflags |= 0x02u; // UF
+        }
+        uint64_t expOut = (sigOut >= (1ULL << fbits)) ? 1ULL : 0ULL;
+        uint64_t fracOut = sigOut & ((1ULL << fbits) - 1ULL);
+        return boxRes((static_cast<uint64_t>(outSign) << (fbits + ebits)) | (expOut << fbits) | fracOut, fmt);
+    }
+
+    static uint64_t evalSqrtVal(uint64_t rawA, uint8_t fmt, uint8_t rm,
+                                bool aCanonNaN, uint8_t& fflags) noexcept {
+        fflags = 0;
+        const int fbits = (fmt == 1u) ? 10 : (fmt == 2u) ? 23 : 52;
+        const int ebits = (fmt == 1u) ? 5  : (fmt == 2u) ? 8  : 11;
+        const int bias  = (1 << (ebits - 1)) - 1;
+        const int emax  = (1 << ebits) - 1;
+        const uint64_t qnan = (static_cast<uint64_t>(emax) << fbits) | (1ULL << (fbits - 1));
+
+        FpUnpacked a = unpack(rawA, fmt, aCanonNaN);
+        bool opInvalid = (a.sign && !a.isZero && !a.isQNaN) || a.isSNaN;
+        if (a.isNaN || opInvalid) {
+            if (opInvalid) fflags |= 0x10u; // NV
+            return boxRes(qnan, fmt);
+        }
+        if (a.isZero) {
+            return boxRes(static_cast<uint64_t>(a.sign) << (fbits + ebits), fmt);
+        }
+        if (a.isInf) {
+            return boxRes(static_cast<uint64_t>(emax) << fbits, fmt);
+        }
+
+        // a = a.sig * 2^(a.exp - fbits), with a.sig in [2^fbits, 2^(fbits+1)-1]
+        // Make exponent even: if a.exp is odd, multiply radicand by 2 and subtract 1 from exp
+        int32_t e = a.exp;
+        __uint128_t rad = static_cast<__uint128_t>(a.sig);
+        if ((e & 1) != 0) {
+            rad <<= 1;
+            e -= 1;
+        }
+        int32_t outExp = (e >> 1) + bias;
+        // We want integer floor(sqrt(rad * 2^(fbits + 4))) so result r is in [2^(fbits+2), 2^(fbits+3)-1]:
+        // bit (fbits+2) = hidden 1, bits [fbits+1:2] = fbits fraction, bit 1 = round, bit 0 = low
+        __uint128_t target = rad << (fbits + 4);
+        uint64_t lo = (1ULL << (fbits + 2));
+        uint64_t hi = (1ULL << (fbits + 3)) - 1ULL;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo + 1ULL) >> 1);
+            if (static_cast<__uint128_t>(mid) * static_cast<__uint128_t>(mid) <= target) {
+                lo = mid;
+            } else {
+                hi = mid - 1ULL;
+            }
+        }
+        uint64_t r = lo;
+        bool remNz = (static_cast<__uint128_t>(r) * static_cast<__uint128_t>(r)) != target;
+        bool lsb = ((r >> 2) & 1ULL) != 0;
+        bool rb  = ((r >> 1) & 1ULL) != 0;
+        bool sb  = ((r & 1ULL) != 0) || remNz;
+        uint64_t sigOut = r >> 2;
+        if (roundNeedInc(rm, false, lsb, rb, sb)) {
+            sigOut += 1ULL;
+            if (sigOut >= (1ULL << (fbits + 1))) {
+                sigOut >>= 1;
+                outExp += 1;
+            }
+        }
+        if (rb || sb) fflags |= 0x01u; // NX (sqrt never overflows or underflows!)
+        uint64_t fracOut = sigOut & ((1ULL << fbits) - 1ULL);
+        return boxRes((static_cast<uint64_t>(outExp) << fbits) | fracOut, fmt);
+    }
+
+public:
     FdivSqrtFu() { io_out.ready = true; reset(true); }
 
     void reset(bool rst) override {
         in_reset = rst;
         if (rst) {
-            state_reg.reset();
-            remCycles_reg.reset();
-            out_reg.reset();
+            outCtrl_uop_reg.reset();
+            outCtrl_fmt_reg.reset();
+            div_fsm_q.reset();
+            div_wakeupSuccessReg.reset();
+            div_outValidBlock.reset();
+            div_iter_num_q.reset();
+            div_fmt_onehot_q.reset();
+            div_out_exp_diff_q.reset();
+            div_a_lt_b_shifted_q.reset();
+            div_res_q.reset();
+            div_fflags_q.reset();
+            sqrt_fsm_q.reset();
+            sqrt_wakeupSuccessReg.reset();
+            sqrt_outValidBlock.reset();
+            sqrt_iter_num_q.reset();
+            sqrt_fmt_q.reset();
+            sqrt_res_q.reset();
+            sqrt_fflags_q.reset();
         }
         evalComb();
     }
 
+    void setWakeupSuccess(bool ok) noexcept {
+        io_wakeupSuccess = ok;
+        div_wakeupSuccessReg.write(lastFlush_i ? true : ok);
+        sqrt_wakeupSuccessReg.write(lastFlush_i ? true : ok);
+    }
+
     void evalComb() override {
-        State st = state_reg.read();
-        io_in.ready = (!in_reset) && (st == State::Idle);
+        const uint8_t dfsm = div_fsm_q.read();
+        const uint8_t sfsm = sqrt_fsm_q.read();
+        const bool div_ready  = (dfsm & 0x01u) != 0;
+        const bool sqrt_ready = (sfsm & 0x01u) != 0;
+        const bool start_ready = (!in_reset) && div_ready && sqrt_ready;
+        io_in.ready = start_ready;
 
-        bool flushed = (st != State::Idle) && io_flush.valid &&
-                       robNeedFlush(out_reg.read().uop.robIdx, io_flush.bits);
-        io_out.valid = (st == State::Finish) && !flushed;
-        io_out.bits  = out_reg.read();
-        io_outValidAhead3Cycle = false;
+        const bool start_fire = start_ready && io_in.valid;
+        const RobPtr thisRobIdx = (start_ready || start_fire)
+            ? io_in.bits.uop.robIdx
+            : outCtrl_uop_reg.read().robIdx;
+        const bool flush_i = io_flush.valid && robNeedFlush(thisRobIdx, io_flush.bits);
+        lastFlush_i = flush_i;
 
-        if (flushed) {
-            state_reg.write(State::Idle);
-            return;
-        }
+        const uint16_t op = io_in.bits.uop.fuOpType;
+        const bool is_sqrt = (op & 0x1u) != 0;
+        const uint8_t fmt = (io_fpuFmt != 0u) ? io_fpuFmt : (((op & 0x80u) != 0) ? 2u : 3u);
+        const uint8_t rm  = (io_fpuRm != 7u) ? (io_fpuRm & 0x7u) : (io_csrFrm & 0x7u);
 
-        State nxt = st;
-        if (st == State::Idle && io_in.fire()) {
-            bool inFlushed = io_flush.valid && robNeedFlush(io_in.bits.uop.robIdx, io_flush.bits);
-            if (!inFlushed) {
-                uint16_t op = io_in.bits.uop.fuOpType;
-                bool isSqrt = (op & 0x1u) != 0;
-                bool isF32  = (io_fpuFmt == 2u) || (io_fpuFmt == 0u && ((op & 0x80u) != 0));
-                ExuOutputBundle res{};
-                res.uop = io_in.bits.uop;
-                if (isF32) {
-                    float a = FpuHelpers::unboxF32(io_in.bits.src[0]);
-                    float b = FpuHelpers::unboxF32(io_in.bits.src[1]);
-                    res.data = FpuHelpers::packF32(isSqrt ? std::sqrt(a) : (a / b));
-                } else {
-                    double a = FpuHelpers::unboxF64(io_in.bits.src[0]);
-                    double b = FpuHelpers::unboxF64(io_in.bits.src[1]);
-                    res.data = FpuHelpers::packF64(isSqrt ? std::sqrt(a) : (a / b));
-                }
-                // FloatDividerR64: radix-64 iterations (5 iter for f32, 9 iter for f64)
-                uint8_t iters = isF32 ? 5u : 9u;
-                out_reg.write(res);
-                remCycles_reg.write(iters);
-                nxt = State::Pre;
-            }
-        } else if (st == State::Pre) {
-            nxt = State::Iter;
-        } else if (st == State::Iter) {
-            uint8_t c = remCycles_reg.read();
-            if (c == 2u) {
-                io_outValidAhead3Cycle = true;
-            }
-            if (c <= 1u) {
-                nxt = State::Post;
+        const uint64_t src0 = io_in.bits.src[0];
+        const uint64_t src1 = io_in.bits.src[1];
+        const bool aCanonNaN = (fmt == 2u && (src0 >> 32) != 0xFFFFFFFFULL) ||
+                               (fmt == 1u && (src0 >> 16) != 0xFFFFFFFFFFFFULL);
+        const bool bCanonNaN = (fmt == 2u && (src1 >> 32) != 0xFFFFFFFFULL) ||
+                               (fmt == 1u && (src1 >> 16) != 0xFFFFFFFFFFFFULL);
+
+        // --- 1. FloatDividerR64 combinational ---
+        const bool div_start_v = (!in_reset) && (!is_sqrt) && io_in.valid;
+        const bool div_start_hs = div_start_v && div_ready;
+        FpUnpacked da = unpack(src0, fmt, aCanonNaN);
+        FpUnpacked db = unpack(src1, fmt, bCanonNaN);
+        const bool div_early = da.isNaN || db.isNaN ||
+                               (da.isInf && db.isInf) || (da.isZero && db.isZero) ||
+                               da.isInf || db.isZero || da.isZero || db.isInf;
+        const bool div_b_pow2 = (db.rawFrac52 == 0ULL);
+        const bool div_init_1 = !(da.expIsZero || db.expIsZero);
+
+        const uint16_t cur_exp_diff = div_out_exp_diff_q.read() & 0x1FFFu;
+        const bool div_res_denorm = ((cur_exp_diff & 0xFFFu) == 0u) || (((cur_exp_diff >> 12) & 1u) != 0u);
+        const bool div_ahead3 =
+            (!div_wakeupSuccessReg.read()) ||
+            (div_start_hs && (div_early || div_b_pow2)) ||
+            (((dfsm & 0x08u) != 0) && (div_iter_num_q.read() == (div_res_denorm ? 1u : 2u))) ||
+            (((dfsm & 0x04u) != 0) && ((div_fmt_onehot_q.read() & 0x1u) != 0));
+        const bool div_finish_v = (div_outValidBlock.read() == 0u) &&
+            (((dfsm & 0x20u) != 0) || (((dfsm & 0x10u) != 0) && !div_res_denorm));
+
+        // --- 2. fpsqrt_r16 combinational ---
+        const bool sqrt_start_v = (!in_reset) && is_sqrt && io_in.valid;
+        const bool sqrt_start_hs = sqrt_start_v && sqrt_ready;
+        const bool sqrt_op_inv = (da.sign && !da.isZero && !da.isQNaN) || da.isSNaN;
+        const bool sqrt_early = da.isNaN || sqrt_op_inv || da.isInf || da.isZero || (da.rawFrac52 == 0ULL);
+        const bool sqrt_need_2c = da.expIsZero;
+        const bool sqrt_ahead3 =
+            (!sqrt_wakeupSuccessReg.read()) ||
+            (sqrt_start_hs && sqrt_early) ||
+            (((sfsm & 0x04u) != 0) && (sqrt_iter_num_q.read() == 2u));
+        const bool sqrt_finish_v = ((sfsm & 0x08u) != 0) && (sqrt_outValidBlock.read() == 0u);
+
+        // --- 3. Wrapper outputs (FDivSqrt.sv:216-255) ---
+        const bool finish_v = (!in_reset) && (div_finish_v || sqrt_finish_v);
+        const bool finish_ready_i = io_out.ready && finish_v;
+        io_out.valid = finish_v;
+        io_outValidAhead3Cycle = (!in_reset) && (div_ahead3 || sqrt_ahead3);
+
+        ExuOutputBundle outB{};
+        outB.uop = start_fire ? io_in.bits.uop : outCtrl_uop_reg.read();
+        uint64_t rawRes = (div_finish_v ? div_res_q.read() : 0ULL) |
+                          (sqrt_finish_v ? sqrt_res_q.read() : 0ULL);
+        uint8_t outFmt = start_fire ? fmt : outCtrl_fmt_reg.read();
+        outB.data = boxRes(rawRes, outFmt);
+        outB.fflags = (div_finish_v ? div_fflags_q.read() : 0u) |
+                      (sqrt_finish_v ? sqrt_fflags_q.read() : 0u);
+        io_out.bits = outB;
+
+        outCtrl_uop_reg.update(io_in.bits.uop, start_fire);
+        outCtrl_fmt_reg.update(fmt, start_fire);
+
+        // --- 4. Next-state updates for FloatDividerR64 ---
+        uint8_t next_dfsm = 0x01u;
+        if (flush_i) {
+            next_dfsm = 0x01u;
+        } else if (dfsm == 0x01u) {
+            if (div_start_v) {
+                next_dfsm = div_early ? 0x20u : (div_b_pow2 ? 0x10u : (div_init_1 ? 0x04u : 0x02u));
             } else {
-                remCycles_reg.write(static_cast<uint8_t>(c - 1u));
+                next_dfsm = 0x01u;
             }
-        } else if (st == State::Post) {
-            nxt = State::Finish;
-        } else if (st == State::Finish && io_out.ready) {
-            nxt = State::Idle;
+        } else if (dfsm == 0x02u) {
+            next_dfsm = 0x04u;
+        } else if (dfsm == 0x04u) {
+            next_dfsm = 0x08u;
+        } else if (dfsm == 0x08u) {
+            next_dfsm = (div_iter_num_q.read() == 0u) ? 0x10u : 0x08u;
+        } else if (dfsm == 0x10u) {
+            next_dfsm = div_res_denorm ? 0x20u : (finish_ready_i ? 0x01u : 0x10u);
+        } else if (dfsm == 0x20u) {
+            next_dfsm = finish_ready_i ? 0x01u : 0x20u;
         }
-        state_reg.write(nxt);
+        div_fsm_q.write(next_dfsm);
+        div_wakeupSuccessReg.write(flush_i ? true : io_wakeupSuccess);
+
+        if ((div_start_hs && (div_early || div_b_pow2)) || div_ahead3) {
+            div_outValidBlock.write(0x2u);
+        } else if ((dfsm & 0x01u) == 0) {
+            div_outValidBlock.write(static_cast<uint8_t>(div_outValidBlock.read() >> 1));
+        } else {
+            div_outValidBlock.write(div_outValidBlock.read());
+        }
+
+        if (div_start_hs) {
+            uint8_t foh = (fmt == 1u) ? 0x1u : (fmt == 2u) ? 0x2u : 0x4u;
+            div_fmt_onehot_q.write(foh);
+            uint8_t a_lsh = da.expIsZero ? lzd53(da.rawFrac52) : 0u;
+            uint8_t b_lsh = db.expIsZero ? lzd53(db.rawFrac52) : 0u;
+            uint16_t a_exp_b = da.rawExp | (da.expIsZero ? 1u : 0u);
+            uint16_t b_exp_b = db.rawExp | (db.expIsZero ? 1u : 0u);
+            uint16_t bias_c  = (fmt == 1u) ? 15u : (fmt == 2u) ? 127u : 1023u;
+            uint16_t exp_diff = static_cast<uint16_t>(((a_exp_b + bias_c) - a_lsh - b_exp_b + b_lsh) & 0x1FFFu);
+            div_out_exp_diff_q.write(exp_diff);
+
+            uint64_t a_lsh_frac52 = da.expIsZero ? ((da.rawFrac52 << a_lsh) & ((1ULL << 52) - 1ULL)) : da.rawFrac52;
+            uint64_t b_lsh_frac52 = db.expIsZero ? ((db.rawFrac52 << b_lsh) & ((1ULL << 52) - 1ULL)) : db.rawFrac52;
+            div_a_lt_b_shifted_q.write(a_lsh_frac52 < b_lsh_frac52);
+            div_iter_num_q.write((da.rawFrac52 < db.rawFrac52) ? 1u : 0u);
+
+            uint8_t ff = 0;
+            uint64_t rval = evalDivVal(src0, src1, fmt, rm, aCanonNaN, bCanonNaN, ff);
+            div_res_q.write(rval);
+            div_fflags_q.write(ff);
+        } else {
+            div_fmt_onehot_q.write(div_fmt_onehot_q.read());
+            div_a_lt_b_shifted_q.write(div_a_lt_b_shifted_q.read());
+            div_res_q.write(div_res_q.read());
+            div_fflags_q.write(div_fflags_q.read());
+
+            if ((dfsm & 0x04u) != 0) {
+                div_out_exp_diff_q.write(static_cast<uint16_t>((div_out_exp_diff_q.read() - (div_iter_num_q.read() & 1u)) & 0x1FFFu));
+            } else {
+                div_out_exp_diff_q.write(div_out_exp_diff_q.read());
+            }
+
+            if ((dfsm & 0x02u) != 0) {
+                div_iter_num_q.write(div_a_lt_b_shifted_q.read() ? 1u : 0u);
+            } else if ((dfsm & 0x04u) != 0) {
+                uint8_t foh = div_fmt_onehot_q.read();
+                uint8_t needed = (foh & 1u) ? 1u : ((foh & 2u) ? 3u : 8u);
+                div_iter_num_q.write(needed);
+            } else if ((dfsm & 0x08u) != 0) {
+                div_iter_num_q.write(static_cast<uint8_t>((div_iter_num_q.read() - 1u) & 0xFu));
+            } else {
+                div_iter_num_q.write(div_iter_num_q.read());
+            }
+        }
+
+        // --- 5. Next-state updates for fpsqrt_r16 ---
+        uint8_t next_sfsm = 0x01u;
+        if (flush_i) {
+            next_sfsm = 0x01u;
+        } else if (sfsm == 0x01u) {
+            if (sqrt_start_v) {
+                next_sfsm = sqrt_early ? 0x08u : (sqrt_need_2c ? 0x02u : 0x04u);
+            } else {
+                next_sfsm = 0x01u;
+            }
+        } else if (sfsm == 0x02u) {
+            next_sfsm = 0x04u;
+        } else if (sfsm == 0x04u) {
+            next_sfsm = (sqrt_iter_num_q.read() == 0u) ? 0x08u : 0x04u;
+        } else if (sfsm == 0x08u) {
+            next_sfsm = finish_ready_i ? 0x01u : 0x08u;
+        }
+        sqrt_fsm_q.write(next_sfsm);
+        sqrt_wakeupSuccessReg.write(flush_i ? true : io_wakeupSuccess);
+
+        if ((sqrt_start_hs && sqrt_early) || sqrt_ahead3) {
+            sqrt_outValidBlock.write(0x2u);
+        } else if ((sfsm & 0x01u) == 0) {
+            sqrt_outValidBlock.write(static_cast<uint8_t>(sqrt_outValidBlock.read() >> 1));
+        } else {
+            sqrt_outValidBlock.write(sqrt_outValidBlock.read());
+        }
+
+        if (sqrt_start_hs) {
+            uint8_t foh = (fmt == 1u) ? 0x1u : (fmt == 2u) ? 0x2u : 0x4u;
+            sqrt_fmt_q.write(foh);
+            uint8_t needed = (fmt == 1u) ? 2u : (fmt == 2u) ? 5u : 12u;
+            if (sqrt_need_2c) {
+                uint8_t lsh = lzd53(da.rawFrac52);
+                sqrt_iter_num_q.write(static_cast<uint8_t>(((lsh & 0x3u) << 1) | (lsh & 1u)));
+            } else {
+                sqrt_iter_num_q.write(needed);
+            }
+            uint8_t ff = 0;
+            uint64_t rval = evalSqrtVal(src0, fmt, rm, aCanonNaN, ff);
+            sqrt_res_q.write(rval);
+            sqrt_fflags_q.write(ff);
+        } else {
+            sqrt_fmt_q.write(sqrt_fmt_q.read());
+            sqrt_res_q.write(sqrt_res_q.read());
+            sqrt_fflags_q.write(sqrt_fflags_q.read());
+            if ((sfsm & 0x02u) != 0) {
+                uint8_t foh = sqrt_fmt_q.read();
+                uint8_t needed = (foh & 1u) ? 2u : ((foh & 2u) ? 5u : 12u);
+                sqrt_iter_num_q.write(needed);
+            } else if ((sfsm & 0x04u) != 0) {
+                sqrt_iter_num_q.write(static_cast<uint8_t>((sqrt_iter_num_q.read() - 1u) & 0xFu));
+            } else {
+                sqrt_iter_num_q.write(sqrt_iter_num_q.read());
+            }
+        }
     }
 
     void posedge() override {
@@ -1754,9 +2226,24 @@ public:
             reset(true);
             return;
         }
-        state_reg.posedge();
-        remCycles_reg.posedge();
-        out_reg.posedge();
+        outCtrl_uop_reg.posedge();
+        outCtrl_fmt_reg.posedge();
+        div_fsm_q.posedge();
+        div_wakeupSuccessReg.posedge();
+        div_outValidBlock.posedge();
+        div_iter_num_q.posedge();
+        div_fmt_onehot_q.posedge();
+        div_out_exp_diff_q.posedge();
+        div_a_lt_b_shifted_q.posedge();
+        div_res_q.posedge();
+        div_fflags_q.posedge();
+        sqrt_fsm_q.posedge();
+        sqrt_wakeupSuccessReg.posedge();
+        sqrt_outValidBlock.posedge();
+        sqrt_iter_num_q.posedge();
+        sqrt_fmt_q.posedge();
+        sqrt_res_q.posedge();
+        sqrt_fflags_q.posedge();
     }
 };
 

@@ -84,6 +84,7 @@ void LSQ::reset(bool rst) {
         rar_ = {}; rar_next_ = {};
         rar_freelist_.reset();
         rar_rel_d1_valid_ = rar_rel_d1_valid_next_ = false;
+        rar_rel_d2_valid_ = rar_rel_d2_valid_next_ = false;
         rar_rel_d1_paddr_ = rar_rel_d1_paddr_next_ = 0;
         rar_rel_set_mask_.fill(false);
         rar_rel_set_mask_next_.fill(false);
@@ -169,8 +170,11 @@ void LSQ::reset(bool rst) {
         psq_sqDeq_v_reg_ = psq_sqDeq_v_next_     = false;
         psq_sqDeq_b_reg_ = psq_sqDeq_b_next_     = 0;
 
-        st_unc_state_ = st_unc_state_next_ = 0;
-        st_unc_nderr_ = st_unc_nderr_next_ = false;
+        st_unc_state_  = st_unc_state_next_  = 0;
+        st_unc_nderr_  = st_unc_nderr_next_  = false;
+        cbo_state_     = cbo_state_next_     = 0;
+        st_has_hw_err_ = st_has_hw_err_next_ = false;
+        st_has_af_     = st_has_af_next_     = false;
 
         sq_fwd_s1_ = {}; sq_fwd_s1_next_ = {};
         sq_fwd_s2_ = {}; sq_fwd_s2_next_ = {};
@@ -499,9 +503,12 @@ void LSQ::evalComb() {
         if (sa.valid && !psq_need_cancel[sa.sqIdx.value]) {
             uint8_t idx = sa.sqIdx.value;
             auto &pe = psq_next_[idx];
+            const bool is_cbo = !sa.isVec && LSUOp::isCboAll(sa.fuOpType);
             pe.robIdx      = sa.robIdx;
             pe.isRVC       = sa.isRVC;
             pe.cross16Byte = sa.isUnalign && sa.cross16Byte;
+            pe.isCbo       = is_cbo;
+            if (is_cbo) pe.cboType = static_cast<uint8_t>(sa.fuOpType & 0x3U);
             pe.addrValid   = sa.isLastRequest && !sa.miss;
             pe.waitStoreS2 = true;
             // Save vaddr/paddr/size/byteMask on normal req OR first (head) req of cross-16B unaligned store!
@@ -578,13 +585,14 @@ void LSQ::evalComb() {
     psq_commitPtr_next_ = cur_c;
 
     // Advance addrReadyPtr & dataReadyPtr (IssuePtrMoveStride = 4, registered outputs)
+    const bool psq_redir_need_clean = psq_redir_d4_ && (psq_upper > psq_redirPtr_d4_);
     MultiFlagSqPtr ar_next = psq_addrReadyPtr_;
     if (psq_redir_d4_ && ar_next >= psq_redirPtr_d4_) {
         ar_next = psq_redirPtr_d4_;
     } else {
         for (int s = 0; s < 4; ++s) {
             if (ar_next != psq_upper && (psq_[ar_next.value].addrValid || psq_[ar_next.value].vecInactive) &&
-                (!psq_redir_d4_ || psq_[ar_next.value].committed)) {
+                (!psq_redir_need_clean || psq_[ar_next.value].committed)) {
                 ar_next = ar_next + 1;
             } else {
                 break;
@@ -597,7 +605,7 @@ void LSQ::evalComb() {
     } else {
         for (int s = 0; s < 4; ++s) {
             if (dr_next != psq_upper && (psq_[dr_next.value].dataValid || psq_[dr_next.value].vecInactive) &&
-                (!psq_redir_d4_ || psq_[dr_next.value].committed)) {
+                (!psq_redir_need_clean || psq_[dr_next.value].committed)) {
                 dr_next = dr_next + 1;
             } else {
                 break;
@@ -610,9 +618,19 @@ void LSQ::evalComb() {
     MultiFlagSqPtr dr_ptr = psq_dataReadyPtr_;
     io.issuePtrExt = ar_ptr;
 
-    // PhysicalStoreQueue DeqModule -> 2-wide EnterSbufferQueue (cacheable) OR Uncache (MMIO/NC)
-    st_unc_state_next_ = st_unc_state_;
-    st_unc_nderr_next_ = st_unc_nderr_;
+    // PhysicalStoreQueue DeqModule -> 2-wide EnterSbufferQueue (cacheable), CBO, OR Uncache (MMIO/NC)
+    st_unc_state_next_  = st_unc_state_;
+    st_unc_nderr_next_  = st_unc_nderr_;
+    cbo_state_next_     = cbo_state_;
+    st_has_hw_err_next_ = st_has_hw_err_;
+    st_has_af_next_     = st_has_af_;
+
+    io.cmo_req_valid         = false;
+    io.cmo_req_opcode        = 0;
+    io.cmo_req_address       = 0;
+    io.cmo_resp_ready        = false;
+    io.cmo_inval_event_valid = false;
+    io.cmo_inval_event_paddr = 0;
 
     bool st_unc_req_valid = false;
     UncacheWordReq st_unc_req_bits{};
@@ -622,7 +640,8 @@ void LSQ::evalComb() {
 
     const auto &head_psq = psq_[psq_rdataPtr_.value];
     bool head_active = head_psq.committed && head_psq.allValid && !head_psq.hasException;
-    bool head_is_unc = head_active && (head_psq.mmio || head_psq.nc || !head_psq.memBackTypeMM);
+    bool head_is_cbo = head_active && head_psq.isCbo;
+    bool head_is_unc = head_active && !head_psq.isCbo && (head_psq.mmio || head_psq.nc || !head_psq.memBackTypeMM);
 
     // UnalignQueue (SQUnalignQueueSize = 2: NewStoreQueue.scala:1386-1465)
     uq_next_       = uq_;
@@ -656,14 +675,17 @@ void LSQ::evalComb() {
 
     const auto &pe0 = psq_[psq_rdataPtr_.value];
     const auto &pe1 = psq_[(psq_rdataPtr_ + 1).value];
-    const bool head_cross16 = pe0.cross16Byte;
+    const bool head_cross16     = pe0.cross16Byte;
+    const bool head_is_cbo_zero = pe0.isCbo && (pe0.cboType == 3U);
+    const bool ensbuf_was_empty = ensbuf_q_.empty();
     const bool unc_stall0   = (pe0.mmio || pe0.nc || !pe0.memBackTypeMM) || (st_unc_state_ != 0);
     const bool unc_stall1   = (pe1.mmio || pe1.nc || !pe1.memBackTypeMM) || unc_stall0;
+    const bool cbo_stall0   = pe0.isCbo && !((cbo_state_ == 1) && ensbuf_was_empty);
+    const bool cbo_stall1   = pe1.isCbo || cbo_stall0;
     const bool unalign_stall1 = pe1.cross16Byte && !head_cross16;
 
-    const bool ensbuf_was_empty = ensbuf_q_.empty();
-    const bool to_sbuf_v0 = !unc_stall0 && (!head_cross16 || ensbuf_was_empty) && pe0.committed && !pe0.vecInactive;
-    const bool to_sbuf_v1 = (!unc_stall1 && !unalign_stall1 && pe1.committed && !pe1.vecInactive && to_sbuf_v0) ||
+    const bool to_sbuf_v0 = !unc_stall0 && !cbo_stall0 && (!head_cross16 || ensbuf_was_empty) && pe0.committed && !pe0.vecInactive;
+    const bool to_sbuf_v1 = (!unc_stall1 && !cbo_stall1 && !unalign_stall1 && pe1.committed && !pe1.vecInactive && to_sbuf_v0) ||
                             (head_cross16 && to_sbuf_v0);
 
     uint64_t out0_lo = 0, out0_hi = 0, out1_lo = 0, out1_hi = 0;
@@ -682,12 +704,12 @@ void LSQ::evalComb() {
         ensbuf_enq_in[0].mask    = out0_m & unalign_m0;
         ensbuf_enq_in[0].data_lo = out0_lo;
         ensbuf_enq_in[0].data_hi = out0_hi;
-        ensbuf_enq_in[0].wline   = false;
-        ensbuf_deq_move[0]       = !head_cross16;
+        ensbuf_enq_in[0].wline   = head_is_cbo_zero;
+        ensbuf_deq_move[0]       = !head_cross16 && !head_is_cbo_zero;
     }
     if (to_sbuf_v1) {
         ensbuf_enq_in[1].valid = true;
-        ensbuf_enq_in[1].wline = false;
+        ensbuf_enq_in[1].wline = !head_cross16 && pe1.isCbo && (pe1.cboType == 3U);
         ensbuf_deq_move[1]     = true;
         if (head_cross16) {
             ensbuf_enq_in[1].vaddr   = (pe0.vaddr & ~0xFULL) + 16ULL;
@@ -712,13 +734,16 @@ void LSQ::evalComb() {
     ensbuf_q_.evalComb(ensbuf_enq_in, ensbuf_deq_move, io.sbuffer_ready,
                        ensbuf_enq_rdy, ensbuf_enq_fire, io.sbuffer_req,
                        ensbuf_fire_cnt, sbuf_fired_cnt, sbuf_fired_p0);
-    // Exact DeqModule.sv:629-643: pipelineConnectFireNum[0] is (~headCross16B & port1.fire)!
+    // Exact DeqModule.sv:629-643: pipelineConnectFireNum is 0 when headIsCboZero!
+    const uint8_t pipe_fire_cnt = head_is_cbo_zero
+        ? 0U
+        : (head_cross16 ? (ensbuf_enq_fire[0] ? 1U : 0U) : ensbuf_fire_cnt);
+    const bool pipe_fire_bit0 = !head_is_cbo_zero && !head_cross16 && ensbuf_enq_fire[1];
     const bool rdata_inact_v0 = pe0.committed && ensbuf_was_empty && pe0.vecInactive;
     const bool rdata_inact_v1 = (pe1.committed && ensbuf_was_empty && pe1.vecInactive) &&
-                                (rdata_inact_v0 || (!head_cross16 && ensbuf_enq_fire[1]));
+                                (rdata_inact_v0 || pipe_fire_bit0);
     const uint8_t rdata_inact_move = static_cast<uint8_t>((rdata_inact_v0 ? 1U : 0U) + (rdata_inact_v1 ? 1U : 0U));
-    uint8_t rdata_move = static_cast<uint8_t>(
-        (head_cross16 ? (ensbuf_enq_fire[0] ? 1U : 0U) : ensbuf_fire_cnt) + rdata_inact_move);
+    uint8_t rdata_move = static_cast<uint8_t>(pipe_fire_cnt + rdata_inact_move);
 
     // Update UnalignQueue pointers & entries
     const bool uq_deq_fire = head_cross_page && ensbuf_enq_fire[0];
@@ -781,12 +806,16 @@ void LSQ::evalComb() {
         io.mmioStout.isMMIO = head_psq.mmio || !head_psq.nc;
         io.mmioStout.isNCIO = head_psq.nc;
         io.mmioStout.isRVC  = head_psq.isRVC;
-        io.mmioStout.nderr  = st_unc_nderr_;
+        io.mmioStout.nderr  = st_has_af_;
+        io.mmioStout.hwerr  = st_has_hw_err_;
+        st_has_af_next_     = false;
+        st_has_hw_err_next_ = false;
 
         io.stExcpInfo.valid             = true;
         io.stExcpInfo.robIdx            = head_psq.robIdx;
         io.stExcpInfo.uopIdx            = 0;
-        io.stExcpInfo.exceptionVec      = st_unc_nderr_ ? (1U << ExcpIdx::storeAccessFault) : 0U;
+        io.stExcpInfo.exceptionVec      = (st_has_af_ ? (1U << ExcpIdx::storeAccessFault) : 0U) |
+                                          (st_has_hw_err_ ? (1U << ExcpIdx::hardwareError) : 0U);
         io.stExcpInfo.vaddr             = head_psq.vaddr;
         io.stExcpInfo.gpaddr            = 0;
         io.stExcpInfo.isForVSnonLeafPTE = false;
@@ -795,14 +824,78 @@ void LSQ::evalComb() {
 
         if (io.mmioStout.ready) {
             st_unc_state_next_ = 0;
-            rdata_move    = 1;
+            rdata_move    = static_cast<uint8_t>(rdata_move + 1U);
             mmio_deq_move = 1;
         }
     } else if (st_unc_state_ == 4) {
         if (io.uncache_idResp_valid && !io.uncache_idResp_bits.is2lq) {
             st_unc_state_next_ = 0;
-            rdata_move    = 1;
+            rdata_move    = static_cast<uint8_t>(rdata_move + 1U);
             mmio_deq_move = 1;
+        }
+    }
+
+    // CBO state machine (NewStoreQueue.scala:912-971, DeqModule.sv:716-745)
+    if (cbo_state_ == 0) {
+        if (head_is_cbo) {
+            cbo_state_next_ = (head_psq.cboType == 3U) ? 1 : 2;
+        }
+    } else if (cbo_state_ == 1) {
+        if (io.sbuffer_req[0].valid && io.sbuffer_ready[0]) {
+            cbo_state_next_ = 2;
+        }
+    } else if (cbo_state_ == 2) {
+        if (io.sbuffer_empty && ensbuf_was_empty) {
+            cbo_state_next_ = (head_psq.cboType == 3U) ? 5 : 3;
+        }
+    } else if (cbo_state_ == 3) {
+        io.cmo_req_valid   = true;
+        io.cmo_req_opcode  = head_psq.cboType;
+        io.cmo_req_address = head_psq.paddr;
+        if (io.cmo_req_ready) {
+            cbo_state_next_ = 4;
+        }
+    } else if (cbo_state_ == 4) {
+        io.cmo_resp_ready = true;
+        st_has_hw_err_next_ = io.cmo_resp_valid && io.cmo_resp_corrupt;
+        st_has_af_next_     = io.cmo_resp_valid && io.cmo_resp_denied;
+        if (io.cmo_resp_valid) {
+            cbo_state_next_ = 5;
+        }
+    } else if (cbo_state_ == 5) {
+        io.mmioStout.valid  = true;
+        io.mmioStout.robIdx = head_psq.robIdx;
+        io.mmioStout.sqIdx  = psq_rdataPtr_;
+        io.mmioStout.paddr  = head_psq.paddr;
+        io.mmioStout.vaddr  = head_psq.vaddr;
+        io.mmioStout.isMMIO = head_psq.mmio || (!head_psq.nc && !head_psq.memBackTypeMM);
+        io.mmioStout.isNCIO = head_psq.nc;
+        io.mmioStout.isRVC  = head_psq.isRVC;
+        io.mmioStout.nderr  = st_has_af_;
+        io.mmioStout.hwerr  = st_has_hw_err_;
+        st_has_af_next_     = false;
+        st_has_hw_err_next_ = false;
+
+        io.stExcpInfo.valid             = true;
+        io.stExcpInfo.robIdx            = head_psq.robIdx;
+        io.stExcpInfo.uopIdx            = 0;
+        io.stExcpInfo.exceptionVec      = (st_has_af_ ? (1U << ExcpIdx::storeAccessFault) : 0U) |
+                                          (st_has_hw_err_ ? (1U << ExcpIdx::hardwareError) : 0U);
+        io.stExcpInfo.vaddr             = head_psq.vaddr;
+        io.stExcpInfo.gpaddr            = 0;
+        io.stExcpInfo.isForVSnonLeafPTE = false;
+        io.stExcpInfo.vaNeedExt         = true;
+        io.stExcpInfo.isHyper           = false;
+
+        if (io.mmioStout.ready) {
+            cbo_state_next_ = 0;
+            rdata_move      = static_cast<uint8_t>(rdata_move + 1U);
+            mmio_deq_move   = 1;
+            const auto &dq0 = psq_[psq_deqPtr_.value];
+            if (dq0.allValid && !dq0.hasException && dq0.isCbo && dq0.cboType == 2U) {
+                io.cmo_inval_event_valid = true;
+                io.cmo_inval_event_paddr = dq0.paddr;
+            }
         }
     }
 
@@ -835,7 +928,7 @@ void LSQ::evalComb() {
     io.physicalStoreQueueFull = (psq_valid_cnt == StoreQueuePhysicalSize);
     io.force_write            = psq_forceWrite_reg_;
     psq_forceWrite_next_      = (psq_valid_cnt >= 60U) ? true : ((psq_valid_cnt >= 55U) && psq_forceWrite_reg_);
-    io.flushSbuffer_valid     = false; // NewStoreQueue.scala:963 cboState === CboState.flushSb
+    io.flushSbuffer_valid     = (cbo_state_ == 2); // NewStoreQueue.scala:965 cboState === CboState.flushSb
 
     // ========================================================================
     // 4. PhysicalStoreQueue ForwardModule (S0 -> S1 -> S2)
@@ -871,11 +964,12 @@ void LSQ::evalComb() {
             for (unsigned j = 0; j < StoreQueuePhysicalSize; ++j) {
                 const auto &pe = psq_[j];
                 if (pe.addrValid) addr_valid_vec |= (1ULL << j);
-                if (pe.dataValid) data_valid_vec |= (1ULL << j);
+                if (pe.dataValid && (!pe.isCbo || pe.cboType == 3U)) data_valid_vec |= (1ULL << j);
 
-                bool same16_v = ((pe.vaddr >> 4) == s1.vaddr_hi);
-                bool next16_v = pe.cross16Byte && (((pe.vaddr >> 4) + 1ULL) == s1.vaddr_hi);
-                if ((same16_v || next16_v) && pe.addrValid) vaddr_match_vec |= (1ULL << j);
+                bool same16_v   = ((pe.vaddr >> 4) == s1.vaddr_hi);
+                bool next16_v   = pe.cross16Byte && (((pe.vaddr >> 4) + 1ULL) == s1.vaddr_hi);
+                bool sameLine_v = ((pe.vaddr >> 6) == (s1.vaddr_hi >> 2));
+                if ((same16_v || next16_v || (pe.isCbo && sameLine_v)) && pe.addrValid) vaddr_match_vec |= (1ULL << j);
 
                 uint8_t l_start = next16_v ? static_cast<uint8_t>(s1.loadStart + 16U) : s1.loadStart;
                 uint8_t l_end   = next16_v ? static_cast<uint8_t>(s1.loadEnd + 16U)   : s1.loadEnd;
@@ -883,9 +977,10 @@ void LSQ::evalComb() {
                 uint8_t st_end   = static_cast<uint8_t>(st_start + sizeByteOffset(pe.size));
                 if (st_start <= l_end && st_end >= l_start) overlap_vec |= (1ULL << j);
 
-                bool same16_p = ((pe.paddr >> 4) == load_paddr_hi);
-                bool next16_p = pe.cross16Byte && (((pe.paddr >> 4) + 1ULL) == load_paddr_hi);
-                if (same16_p || next16_p) paddr_match_vec |= (1ULL << j);
+                bool same16_p   = ((pe.paddr >> 4) == load_paddr_hi);
+                bool next16_p   = pe.cross16Byte && (((pe.paddr >> 4) + 1ULL) == load_paddr_hi);
+                bool sameLine_p = ((pe.paddr >> 6) == (fo.s1_paddr >> 6));
+                if (same16_p || next16_p || (pe.isCbo && sameLine_p)) paddr_match_vec |= (1ULL << j);
             }
 
             uint64_t age_mask  = s1.ageMaskLow | s1.ageMaskHigh;
@@ -948,8 +1043,9 @@ void LSQ::evalComb() {
                 }
             }
 
+            bool cbo_fwd_fail = fwd_valid && psq_[sel_idx].isCbo && (psq_[sel_idx].cboType != 3U);
             bool safe_fwd = !multi_match || full_overlap;
-            s2n.forwardInvalid = !safe_fwd || cross_4k_page;
+            s2n.forwardInvalid = !safe_fwd || cbo_fwd_fail || cross_4k_page;
             s2n.matchInvalid   = paddr_no_match && !cross_4k_page && safe_fwd;
 
             // MDP strict / precise addrInvalid check
@@ -1007,15 +1103,16 @@ void LSQ::evalComb() {
     std::array<bool, LoadQueueRAWSize> raw_free_mask{};
 
     const uint16_t rel1_ppaddr = genRarPartialPAddr(io.release_paddr);
+    // LoadQueueRAR.scala:133-134 -> LoadQueueRAR.sv:10079-10082:
+    // release2Cycle is a Reg whose .valid input is RegNext(io.release.valid) (2-cycle shift),
+    // while release2Cycle.bits.paddr latches io.release.bits.paddr on io.release.valid!
+    rar_rel_d2_valid_next_     = rar_rel_d1_valid_;
     rar_rel_d1_valid_next_     = io.release_valid;
     rar_rel_d1_paddr_next_     = io.release_valid ? io.release_paddr : rar_rel_d1_paddr_;
 
     // LoadQueueRAR.scala:206-213, 272-277
     for (size_t i = 0; i < LoadQueueRARSize; ++i) {
         rar_rel_set_mask_next_[i] = rar_[i].allocated && io.release_valid && (rar_[i].ppaddr == rel1_ppaddr);
-        if (rar_rel_set_mask_[i]) {
-            rar_next_[i].released = true;
-        }
         if (rar_[i].allocated && (rar_[i].lqIdx <= vlq_deqPtr_ || robNeedFlush(rar_[i].robIdx, redir))) {
             rar_next_[i].allocated = false;
             rar_free_mask[i]       = true;
@@ -1093,7 +1190,7 @@ void LSQ::evalComb() {
                         ++rar_num_alloc;
                         bool init_rel = vq.s2_is_nc ||
                                         (vq.s2_data_valid &&
-                                         ((rar_rel_d1_valid_ && ((vs2.s1_paddr >> 6) == (rar_rel_d1_paddr_ >> 6))) ||
+                                         ((rar_rel_d2_valid_ && ((vs2.s1_paddr >> 6) == (rar_rel_d1_paddr_ >> 6))) ||
                                           (io.release_valid && ((vs2.s1_paddr >> 6) == (io.release_paddr >> 6)))));
                         rar_next_[slot]       = RarEntry{true, init_rel, vs2.s1_lqIdx, vs2.s1_robIdx, req_ppaddr};
                         rar_last_acc_next_[w] = true;
@@ -1123,6 +1220,12 @@ void LSQ::evalComb() {
         }
         viol_s2_next_[w] = vq;
     }
+    // LoadQueueRAR.sv:6998-7003: RegNext(releaseMmask & allocated & release1Cycle.valid) ORs on top of enqueue init_rel
+    for (size_t i = 0; i < LoadQueueRARSize; ++i) {
+        if (rar_rel_set_mask_[i]) {
+            rar_next_[i].released = true;
+        }
+    }
     rar_freelist_.evalComb(rar_num_alloc, rar_free_mask);
     raw_freelist_.evalComb(raw_num_alloc, raw_free_mask);
 
@@ -1149,10 +1252,11 @@ void LSQ::evalComb() {
             for (size_t i = 0; i < LoadQueueRAWSize; ++i) {
                 const auto &re = raw_[i];
                 if (!re.allocated || !re.datavalid || raw_will_revoke[i] || robNeedFlush(re.robIdx, redir)) continue;
-                // LoadQueueRAW.scala:327-333: isAfter(re.robIdx, sa.robIdx) && paddr[27:4] match && mask match
-                if (sa.robIdx < re.robIdx &&
-                    (((re.paddr >> 4) & 0xFFFFFFULL) == ((sa.paddr >> 4) & 0xFFFFFFULL)) &&
-                    ((re.mask & st_mask) != 0)) {
+                // LoadQueueRAW.scala:324-333: violationCheckLine compares paddr[27:6], else paddr[27:4]
+                const bool paddr_match = sa.wlineflag
+                    ? (((re.paddr >> 6) & 0x3FFFFFULL) == ((sa.paddr >> 6) & 0x3FFFFFULL))
+                    : (((re.paddr >> 4) & 0xFFFFFFULL) == ((sa.paddr >> 4) & 0xFFFFFFULL));
+                if (sa.robIdx < re.robIdx && paddr_match && ((re.mask & st_mask) != 0)) {
                     if (!rb0.valid || re.robIdx < rb0.robIdx) {
                         rb0.valid       = true;
                         rb0.robIdx      = re.robIdx;
@@ -1399,8 +1503,10 @@ void LSQ::evalComb() {
             if (lsq_unc_state_ == 1) lsq_unc_state_next_ = 0;
         } else {
             if (st_unc_state_ == 2) {
-                st_unc_nderr_next_ = (io.uncache_resp_bits.denied || io.uncache_resp_bits.corrupt);
-                st_unc_state_next_ = 3; // writeback
+                st_unc_nderr_next_  = (io.uncache_resp_bits.denied || io.uncache_resp_bits.corrupt);
+                st_has_af_next_     = io.uncache_resp_bits.denied;
+                st_has_hw_err_next_ = io.uncache_resp_bits.corrupt;
+                st_unc_state_next_  = 3; // writeback
             }
             if (lsq_unc_state_ == 2) lsq_unc_state_next_ = 0;
         }
@@ -1880,6 +1986,7 @@ void LSQ::posedge() {
     rar_         = rar_next_;
     rar_freelist_.posedge();
     rar_rel_d1_valid_ = rar_rel_d1_valid_next_;
+    rar_rel_d2_valid_ = rar_rel_d2_valid_next_;
     rar_rel_d1_paddr_ = rar_rel_d1_paddr_next_;
     rar_rel_set_mask_ = rar_rel_set_mask_next_;
     raw_         = raw_next_;
@@ -1962,8 +2069,11 @@ void LSQ::posedge() {
     psq_sqDeq_v_reg_ = psq_sqDeq_v_next_;
     psq_sqDeq_b_reg_ = psq_sqDeq_b_next_;
 
-    st_unc_state_ = st_unc_state_next_;
-    st_unc_nderr_ = st_unc_nderr_next_;
+    st_unc_state_  = st_unc_state_next_;
+    st_unc_nderr_  = st_unc_nderr_next_;
+    cbo_state_     = cbo_state_next_;
+    st_has_hw_err_ = st_has_hw_err_next_;
+    st_has_af_     = st_has_af_next_;
 
     sq_fwd_s1_ = sq_fwd_s1_next_;
     sq_fwd_s2_ = sq_fwd_s2_next_;

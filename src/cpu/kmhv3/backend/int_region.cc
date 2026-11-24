@@ -148,6 +148,7 @@ void IntRegion::preEvalI2F() {
     eb.uop.ftqOffset = p.exu.ftqOffset;
     eb.uop.pd.isRVC  = p.exu.isRVC;
     eb.uop.imm       = p.exu.imm;
+    eb.uop.fpu_wflags = p.hasDisp ? p.disp.fpu_wflags : p.exu.fpu_wflags;
     if (p.hasDisp && p.disp.debug_instr != 0) eb.uop.instr = p.disp.debug_instr;
     eb.src[0] = p.exu.src[0];
     eb.src[1] = p.exu.src[1];
@@ -271,6 +272,7 @@ void IntRegion::evalComb() {
             ? BackendImmExtractor::signExt50To64(p.exu.pc & ((1ULL << 50) - 1ULL))
             : (p.exu.pc & ((1ULL << 50) - 1ULL));
         eb.uop.pc = pcExt + static_cast<uint64_t>(BackendImmExtractor::getPcOffset(p.exu.ftqOffset, p.exu.isRVC));
+        eb.uop.fpu_wflags = p.hasDisp ? p.disp.fpu_wflags : p.exu.fpu_wflags;
         if (p.hasDisp && p.disp.debug_instr != 0) {
             eb.uop.instr = p.disp.debug_instr;
         }
@@ -420,7 +422,8 @@ void IntRegion::evalComb() {
                 wb.pdest  = static_cast<uint8_t>(i2fFu.io_out.bits.uop.pdest & 0xFFu);
                 wb.fpWen  = i2fFu.io_out.bits.uop.fpWen;
                 wb.fflags = i2fFu.io_out.bits.fflags & 0x1Fu;
-                wb.wflags = (i2fFu.io_out.bits.fflags != 0) || i2fFu.io_out.bits.uop.fpWen;
+                // ExeUnit.scala:421 & ExeUnitImp_4.sv:945-946: wflags := _i2f_io_out_bits_ctrl_fpu_wflags
+                wb.wflags = i2fFu.io_out.bits.uop.fpu_wflags;
                 leg = i2fFu.io_out.bits;
             } else if (i2vFu.io_out.valid) {
                 if (i2vFu.io_out.bits.uop.fpWen) {

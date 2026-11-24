@@ -335,6 +335,7 @@ private:
 
     // 4) TLXbar_5 & TLXbar_6 round-robin & multi-beat lock registers
     std::array<Reg<uint8_t>, 4> xbar5_a_mask{Reg<uint8_t>{0x7u}, Reg<uint8_t>{0x7u}, Reg<uint8_t>{0x7u}, Reg<uint8_t>{0x7u}};
+    std::array<Reg<uint8_t>, 2> xbar5_b_mask{Reg<uint8_t>{0x3u}, Reg<uint8_t>{0x3u}};
     std::array<Reg<uint8_t>, 4> xbar5_d_mask{Reg<uint8_t>{0x3u}, Reg<uint8_t>{0x3u}, Reg<uint8_t>{0xFu}, Reg<uint8_t>{0xFu}};
     std::array<Reg<uint8_t>, 4> xbar5_d_beats_left{};
     std::array<Reg<uint8_t>, 4> xbar5_d_locked_src{};
@@ -432,6 +433,8 @@ public:
         void (*csrcpy)(void*, bool) = nullptr;
         void (*memcpy)(uint64_t, void*, size_t, bool) = nullptr;
         void (*raise_intr)(uint64_t) = nullptr;
+        void (*interrupt_delegate)(void*) = nullptr;
+        void (*non_reg_interrupt_pending)(void*) = nullptr;
         void (*guided_exec)(void*) = nullptr;
         void (*load_flash)(const char*, size_t) = nullptr;
         void (*set_ramsize)(size_t) = nullptr;
@@ -527,6 +530,7 @@ private:
     std::array<PendingArchEvent, 3> arch_event_delay{};
     std::array<RobArchUpdateGroup, DefaultConfigParams::RobSize> rob_arch_groups{};
     bool prev_rob_excp_valid = false;
+    uint32_t prev_non_reg_ip_mask = 0xFFFFFFFFu;
     std::array<uint64_t, 8> last_commit_data{};
 
     struct TraceCommitRecord {

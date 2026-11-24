@@ -368,8 +368,9 @@ void LoadUnits::evalComb() {
         io.dcache[w].s2_pc       = 0;
 
         auto &vq = io.ld_viol_query[w];
-        vq.s2_kill       = s2_kill || p2.tlbMiss || p2.hasException;
+        vq.s2_kill       = s2_kill;
         vq.s2_valid      = false;
+        vq.s2_is_nc      = false;
         vq.s2_data_valid = false;
 
         if (p2.valid && !s2_kill) {
@@ -397,8 +398,21 @@ void LoadUnits::evalComb() {
                     if (!p2.align && (pf_mmio || (p2.nc && !p2.isPrefetch))) pf_exc = true;
                 }
             }
-            const bool pf_unc = !p2.uncacheReplay && (pf_mmio || p2.nc);
-            const bool pf_s2_v = p2.valid && !p2.tlbMiss && !p2.isSwInstrPrefetch && !p2.isVector &&
+            // NewLoadUnit.scala:621,728-731,929,963-975,1197:
+            // tlbHit = TlbAccessResult.isHit(tlbAccessResult) -> false when noQuery (FastReplay / uncacheReplay / swInstrPrefetch / hwPrefetch)
+            for (int ch = 0; ch < 2; ++ch) {
+                if (io.forward_D[w][ch].s2_valid && (io.forward_D[w][ch].s2_denied || io.forward_D[w][ch].s2_corrupt))
+                    pf_exc = true;
+            }
+            if (io.forward_mshr[w].s2_valid && (io.forward_mshr[w].s2_denied || io.forward_mshr[w].s2_corrupt))
+                pf_exc = true;
+            if (p2.uncacheReplay && io.unc_bypass[w].s2_nderr)
+                pf_exc = true;
+            const bool pf_tlb_hit = !p2.tlbMiss && (p2.entrance != SrcEntrance::FastReplay) &&
+                                    !p2.uncacheReplay && !p2.isSwInstrPrefetch &&
+                                    !(p2.isPrefetch && !p2.isFirstIssue);
+            const bool pf_unc = pf_tlb_hit && (pf_mmio || p2.nc);
+            const bool pf_s2_v = p2.valid && pf_tlb_hit && !p2.isVector &&
                                  !pf_exc && !pf_unc && !p2.uncacheReplay && p2.isFirstIssue;
             io.prefetchTrainHintS2[w] = pf_s2_v;
             pf_train_s3_next_[w].valid = pf_s2_v;
@@ -409,7 +423,7 @@ void LoadUnits::evalComb() {
                 pf_train_s3_next_[w].miss         = io.dcache[w].resp_bits.miss;
                 pf_train_s3_next_[w].metaSource   = io.dcache[w].resp_bits.meta_prefetch;
                 pf_train_s3_next_[w].isFirstIssue = p2.isFirstIssue;
-                pf_train_s3_next_[w].isHwPrefetch = false;
+                pf_train_s3_next_[w].isHwPrefetch = p2.isPrefetch && !p2.isFirstIssue;
             }
         }
 
@@ -536,8 +550,11 @@ void LoadUnits::evalComb() {
                     if (n3.storeSetHit && io.sta_nuke[s].robIdx == n3.waitForRobIdx) {
                         fast_nuke_first = true;
                     }
+                    const bool paddr_match = io.sta_nuke[s].matchLine
+                        ? ((io.sta_nuke[s].paddr >> 6) == (n3.paddr >> 6))
+                        : ((io.sta_nuke[s].paddr >> 4) == (n3.paddr >> 4));
                     if (!n3.tlbMiss && io.sta_nuke[s].robIdx < n3.robIdx &&
-                        ((io.sta_nuke[s].paddr >> 4) == (n3.paddr >> 4)) &&
+                        paddr_match &&
                         ((io.sta_nuke[s].mask & n3.mask) != 0)) {
                         nuke = true;
                     }
@@ -582,7 +599,9 @@ void LoadUnits::evalComb() {
                 }
             }
 
-            if (trouble_maker && !n3.tlbMiss && !is_uncache && !prev_stage_nuke) {
+            // NewLoadUnit.scala:1068, 1189-1192: nukeQueryReqValid = troubleMaker && !prevStageNuke
+            // (issued even on tlbMiss / isUncache and revoked in S3 via s3Revoke!)
+            if (trouble_maker && !prev_stage_nuke) {
                 vq.s2_valid      = true;
                 vq.s2_is_nc      = n3.ncReplay;
                 vq.s2_data_valid = full_fwd || n3.ncReplay ||
@@ -672,6 +691,7 @@ void LoadUnits::evalComb() {
                              robNeedFlush(p1.robIdx, redir_d1_) ||
                              (is_unalign_tail && robNeedFlush(p1.robIdx, redir_d2_));
         io.prefetchTrainHintS1[w] = p1.valid && !s1_kill && p1.isFirstIssue;
+        io.tlb_s2xlate_kill[w] = s1_kill;
 
         uint64_t paddr   = p1.paddr;
         bool tlb_miss    = false;
@@ -722,7 +742,7 @@ void LoadUnits::evalComb() {
         io.forward_mshrStData[w].s1_paddr = paddr;
 
         auto &vq = io.ld_viol_query[w];
-        vq.s1_valid     = p1.valid && !kill_fwd && !(p1.uncacheReplay && !p1.ncReplay) && !(!p1.uncacheReplay && is_nc);
+        vq.s1_valid     = p1.valid && !s1_kill;
         vq.s1_lqIdx     = p1.lqIdx;
         vq.s1_sqIdx     = p1.sqIdx;
         vq.s1_robIdx    = p1.robIdx;
@@ -760,8 +780,11 @@ void LoadUnits::evalComb() {
                     if (p1.storeSetHit && io.sta_nuke[s].robIdx == p1.waitForRobIdx) {
                         s1_fast_nuke_first = true;
                     }
+                    const bool paddr_match = io.sta_nuke[s].matchLine
+                        ? ((io.sta_nuke[s].paddr >> 6) == (paddr >> 6))
+                        : ((io.sta_nuke[s].paddr >> 4) == (paddr >> 4));
                     if (!tlb_miss && !has_exc && io.sta_nuke[s].robIdx < p1.robIdx &&
-                        ((io.sta_nuke[s].paddr >> 4) == (paddr >> 4)) &&
+                        paddr_match &&
                         ((io.sta_nuke[s].mask & p1.mask) != 0)) {
                         s1_cause |= (1U << LoadReplayCause::C_NK);
                     }
@@ -894,6 +917,9 @@ void LoadUnits::evalComb() {
             s0.shouldFastReplay = false;
             s0.rrBcCandidate    = false;
             s0.rrBcGrant        = false;
+            s0.forwardD         = false;
+            s0.uncacheReplay    = false;
+            s0.ncReplay         = false;
             bool cw = false, cb = false;
             lduAlignCheck(s0.vaddr, s0.size, s0.align, cw, cb);
             s0.unalignHead      = cb;
@@ -1053,20 +1079,7 @@ void LoadUnits::evalComb() {
                 io.wakeup[w].vlWen  = s0.vlWen;
             }
 
-            const bool is_fast_rep    = (s0.entrance == SrcEntrance::FastReplay);
-            const bool s0_no_query    = is_fast_rep || s0.uncacheReplay || s0.isSwInstrPrefetch;
-            io.tlb_req[w].valid       = !is_fast_rep && !s0.uncacheReplay;
-            io.tlb_req[w].vaddr       = s0.vaddr;
-            io.tlb_req[w].fullva      = s0.fullva;
-            io.tlb_req[w].checkfullva = s0.isFirstIssue && !s0_no_query;
-            io.tlb_req[w].cmd         = MemOpCmd::M_XRD;
-            io.tlb_req[w].hyperinst   = LSUOp::isHlv(s0.fuOpType);
-            io.tlb_req[w].hlvx        = LSUOp::isHlvx(s0.fuOpType);
-            io.tlb_req[w].kill        = s0_no_query;
-            io.tlb_req[w].isPrefetch  = s0.isPrefetch;
-            io.tlb_req[w].no_translate = s0_no_query;
-            io.tlb_req[w].pmp_addr    = s1_no_query_pa;
-            io.tlb_req[w].robIdx      = s0.robIdx;
+            // TLB req valid/vaddr/fuOpType are set outside s0.valid to match needTlbTransSources
 
             if (!s0.uncacheReplay && !s0.isSwInstrPrefetch) {
                 io.dcache[w].req_valid             = true;
@@ -1093,13 +1106,14 @@ void LoadUnits::evalComb() {
             io.sbuf_fwd_s0[w].vaddr = s0.vaddr;
             io.sbuf_fwd_s0[w].sqIdx = s0.sqIdx;
 
-            io.unc_fwd_s0[w].valid = s0.uncacheReplay;
+            const bool is_rep_hi = (s0.entrance == SrcEntrance::ReplayHiPrio);
+            io.unc_fwd_s0[w].valid = is_rep_hi && s0.uncacheReplay;
             io.unc_fwd_s0[w].vaddr = s0.vaddr;
 
-            io.unc_bypass[w].s0_valid = s0.uncacheReplay;
+            io.unc_bypass[w].s0_valid = is_rep_hi && s0.uncacheReplay;
             io.unc_bypass[w].s0_lqIdx = s0.lqIdx;
 
-            if (s0.forwardD) {
+            if (is_rep_hi && s0.forwardD) {
                 io.forward_D[w][0].s0_valid  = true;
                 io.forward_D[w][0].s0_mshrId = s0.mshrId;
                 io.forward_D[w][1].s0_valid  = true;
@@ -1110,6 +1124,48 @@ void LoadUnits::evalComb() {
             io.forward_mshrStData[w].s0_valid = true;
 
             s1_next_[w] = s0;
+        }
+
+        // Exact NewLoadUnit.scala:260-272, 425-441: needTlbTransSources = unalignTail, replayHiPrio, replayLoPrio, vectorIssue, scalarIssue
+        const bool need_tlb_trans = tail_inj_v || rep_hi || rep_lo || vec_v || iss_v;
+        if (need_tlb_trans && dcache_rdy) {
+            uint64_t tlb_va = 0;
+            uint32_t tlb_fuop = 0;
+            if (tail_inj_v) {
+                tlb_va   = (((s1_[w].vaddr >> 4) + 1ULL) << 4) & ((1ULL << 50) - 1ULL);
+                tlb_fuop = s1_[w].fuOpType;
+            } else if (rep_hi) {
+                tlb_va   = rep.vaddr & ((1ULL << 50) - 1ULL);
+                tlb_fuop = rep.fuOpType;
+            } else if (rep_lo) {
+                tlb_va   = rep.vaddr & ((1ULL << 50) - 1ULL);
+                tlb_fuop = rep.fuOpType;
+            } else if (vec_v) {
+                tlb_va   = io.vecldin[w].vaddr & ((1ULL << 50) - 1ULL);
+                tlb_fuop = io.vecldin[w].fuOpType;
+            } else {
+                const auto &in = io.ldin[w];
+                uint64_t va = in.src0 + static_cast<uint64_t>((static_cast<int64_t>(in.imm << 52)) >> 52);
+                tlb_va   = va & ((1ULL << 50) - 1ULL);
+                tlb_fuop = in.fuOpType;
+            }
+            const bool is_fast_rep = (s0.entrance == SrcEntrance::FastReplay);
+            const bool s0_no_query = !s0.valid || is_fast_rep || (s0.entrance == SrcEntrance::ReplayHiPrio && s0.uncacheReplay) || s0.isSwInstrPrefetch || (s0.isPrefetch && !s0.isFirstIssue);
+            io.tlb_req[w].valid        = true;
+            io.tlb_req[w].vaddr        = tlb_va;
+            io.tlb_req[w].fullva       = s0.fullva;
+            io.tlb_req[w].checkfullva  = s0.valid && s0.isFirstIssue;
+            io.tlb_req[w].cmd          = MemOpCmd::M_XRD;
+            io.tlb_req[w].hyperinst    = LSUOp::isHlv(tlb_fuop);
+            io.tlb_req[w].hlvx         = LSUOp::isHlvx(tlb_fuop);
+            io.tlb_req[w].kill         = s0_no_query;
+            io.tlb_req[w].memidx_is_ld = true;
+            io.tlb_req[w].memidx_is_st = false;
+            io.tlb_req[w].memidx_idx   = s0.lqIdx.value;
+            io.tlb_req[w].isPrefetch   = s0.isPrefetch;
+            io.tlb_req[w].no_translate = s0_no_query;
+            io.tlb_req[w].pmp_addr     = s1_no_query_pa;
+            io.tlb_req[w].robIdx       = s0.robIdx;
         }
     }
 }

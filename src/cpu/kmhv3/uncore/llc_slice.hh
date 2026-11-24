@@ -1196,7 +1196,7 @@ public:
             mem_t.size = 6u;
             mem_t.allowRetry = true;
             mem_t.order = 0u;
-            mem_t.memAttr = chi::ChiMemAttr{false, true, true, true};
+            mem_t.memAttr = chi::ChiMemAttr{};
             mem_t.snpAttr = false;
             mem_t.expCompAck = false;
 

@@ -132,6 +132,7 @@ struct DynInstUop {
     int64_t imm = 0;
     PreDecodeInfo pd{};
     bool pred_taken = false;
+    bool fpu_wflags = false;
 };
 
 struct ExuInputBundle {

@@ -270,6 +270,7 @@ public:
     uint8_t io_replaceRCIdx = 0;
     bool io_writesRegCache = false;
 
+    bool io_enqAppend_ready = true;
     IQWakeupBundle io_deq{};
 
     MultiWakeupQueue() { reset(true); }
@@ -335,6 +336,10 @@ public:
         p3_s2.write(!flushStage(s3_1, 1) ? shiftDep(s3_1) : PipeSlot{});
         p3_s3.write(!flushStage(s3_2, 2) ? shiftDep(s3_2) : PipeSlot{});
         PipeSlot d3 = !flushStage(s3_3, 3) ? shiftDep(s3_3) : PipeSlot{};
+
+        // MultiWakeupQueue.scala:62: io.enqAppend.ready := Mux(io.enqAppend.valid, !pipesValidVec.asUInt.orR, true.B)
+        const bool pipesAnyValid = d0.valid || d1.valid || d2.valid || d3.valid;
+        io_enqAppend_ready = io_enqAppend.valid ? (!pipesAnyValid) : true;
 
         PipeSlot pipesOut{};
         if (d0.valid)      pipesOut = d0;
@@ -509,6 +514,7 @@ public:
     std::array<IQWakeupBundle, MaxWakeupIQ> io_wakeupFromIQ{};
     std::array<WBWakeupBundle, MaxWakeupWB> io_wakeupFromWB{};
     Valid<IQWakeupBundle> io_wakeupFromExu{}; // Uncertain wakeup from CSR/Div/Fdiv
+    bool io_wakeupFromExu_ready = true;
     Valid<IQWakeupBundle> io_loadWakeUpIn{};  // External LoadUnit S0 fast wakeup (IssueQueue.scala:1020)
     bool io_useExternalLoadWakeup = false;
 
@@ -988,6 +994,7 @@ public:
                     if (io_og1Resp[dp].failed) {
                         nextCur.issued = false;
                         nextCur.issueTimer = 0;
+                        if (!isMemIQ && !isVecIQ) nextCur.firstIssue = false;
                     } else if (!isMemIQ && !isVecIQ) {
                         dealloc = true;
                     } else {
@@ -997,6 +1004,7 @@ public:
                     if (io_og2Resp[dp].failed) {
                         nextCur.issued = false;
                         nextCur.issueTimer = 0;
+                        nextCur.firstIssue = false;
                     } else {
                         dealloc = true;
                     }
@@ -1065,6 +1073,7 @@ public:
                                 if (io_s2Resp[dp].bits.failed) {
                                     nextCur.issued = false;
                                     nextCur.issueTimer = 0;
+                                    nextCur.firstIssue = false;
                                 } else if (io_s2Resp[dp].bits.finalSuccess) {
                                     dealloc = true;
                                 }
@@ -1087,6 +1096,7 @@ public:
                                 if (io_s2Resp[dp].bits.failed) {
                                     nextCur.issued = false;
                                     nextCur.issueTimer = 0;
+                                    nextCur.firstIssue = false;
                                 } else if (io_s2Resp[dp].bits.finalSuccess) {
                                     dealloc = true;
                                 }
@@ -1374,7 +1384,6 @@ public:
                 og1.sqIdx_value       = win.hasDisp ? (win.disp.sqIdx_value & 0x3Fu)
                                                     : static_cast<uint8_t>(win.uop.sqIdx.value & 0x3Fu);
 
-                winStore.firstIssue = false;
 
                 deqValidRegs[d].write(true);
                 deqIssueRegs[d].write(iss);
@@ -1471,6 +1480,9 @@ public:
             wakeupQueues[d].io_replaceRCIdx = io_replaceRCIdx[d];
             wakeupQueues[d].io_writesRegCache = portWritesRC[d];
             wakeupQueues[d].evalComb();
+            if (d == 0) {
+                io_wakeupFromExu_ready = wakeupQueues[0].io_enqAppend_ready;
+            }
 
             if (memKind == MemIQKind::Ldu && io_useExternalLoadWakeup) {
                 IQWakeupBundle lw = loadWakeup_reg.read();
@@ -1833,7 +1845,8 @@ public:
                     np.uop.v0Wen     = d.v0Wen;
                     np.uop.vlWen     = d.vlWen;
                     np.uop.pdest     = d.pdest;
-                    np.uop.flushPipe = d.flushPipe;
+                    np.uop.flushPipe  = d.flushPipe;
+                    np.uop.fpu_wflags = d.fpu_wflags;
                     np.uop.imm       = d.imm;
                     np.uop.pd.isRVC  = d.isRVC;
                     np.uop.pred_taken = d.predTaken;

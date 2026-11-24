@@ -329,6 +329,7 @@ private:
 
     // Cached current-cycle outputs
     ItlbRespBundle cur_itlb_resp{};
+    bool cur_miss_vec = false;
     bool cur_ptw_req_valid = false;
     uint64_t cur_ptw_req_vpn = 0;
     uint8_t cur_ptw_req_s2xlate = 0;
