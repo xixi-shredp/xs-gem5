@@ -465,7 +465,7 @@ public:
 template <size_t IqNum>
 class RtlIQBalanceGroup {
 public:
-    Reg<std::array<std::array<bool, IqNum>, IqNum>> iqSort_reg{};
+    RegInit<std::array<std::array<bool, IqNum>, IqNum>> iqSort_reg{};
     Reg<std::array<uint8_t, IqNum>> iqSortValidCnt_reg{};
 
     void resetInit() {
@@ -473,7 +473,7 @@ public:
         for (size_t i = 0; i < IqNum; ++i) {
             initSort[i][IqNum - 1 - i] = true;
         }
-        iqSort_reg = Reg<std::array<std::array<bool, IqNum>, IqNum>>(initSort);
+        iqSort_reg = RegInit<std::array<std::array<bool, IqNum>, IqNum>>(initSort);
         iqSortValidCnt_reg.reset();
     }
 

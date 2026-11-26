@@ -240,6 +240,10 @@ void VecRegion::reset(bool rst) {
 
     if (rst) {
         vec_ready = false;
+        active_q_ = true;
+        eval_dirty_ = false;
+        idle_skipped_comb_ = false;
+        outputs_clean_ = false;
         vlRegFile.asyncReset();
         for (auto& r : vfWbDelay_regs) r.reset();
         for (auto& r : v0WbDelay_regs) r.reset();
@@ -264,10 +268,66 @@ void VecRegion::reset(bool rst) {
     }
 }
 
+bool VecRegion::computeActiveQ() const noexcept {
+    if (in_reset) return true;
+    for (size_t i = 0; i < 4; ++i) {
+        if (!iqs_vec[i].isIdleForGate()) return true;
+    }
+    for (size_t p = 0; p < 6; ++p) {
+        if (vfWbDelay_regs[p].read().wen) return true;
+    }
+    for (size_t p = 0; p < 4; ++p) {
+        if (v0WbDelay_regs[p].read().wen) return true;
+        if (vlWbDelay_regs[p].read().wen) return true;
+    }
+    if (flushCopyValid_reg.read() || flushCopyDelayValid_reg.read()) return true;
+    for (size_t i = 0; i < 4; ++i) {
+        if (vecOg1_regs[i].read().valid || vecOg2_regs[i].read().valid) return true;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (pipeToVFEX[i].valid() || toMemVecValid_regs[i].read()) return true;
+        if (vialuFus[i].isActive()) return true;
+        if (vldMgus[i].valid_reg.read()) return true;
+    }
+    if (vfToIntValid_reg.read()) return true;
+    return false;
+}
+
+bool VecRegion::hasActiveInputs() const noexcept {
+    if (io_toIssueBlock_flush.valid || io_flush.valid || io_toExuBlock_flush.valid) return true;
+    if (io_useDispatchPorts) {
+        for (size_t ch = 0; ch < 8; ++ch) {
+            if (io_fromDispatch_valid[ch]) return true;
+        }
+    } else {
+        for (size_t i = 0; i < 4; ++i) {
+            if (iqs_vec[i].io_enq[0].valid || iqs_vec[i].io_enq[1].valid) return true;
+        }
+    }
+    if (io_fromIntVlWb.wen || io_fromIntI2VWb.valid || io_fromFpF2VWb.valid) return true;
+    for (size_t m = 0; m < 2; ++m) {
+        if (io_fromMemVecWbFull[m].valid || io_fromVecMemWb[m].valid || io_vstuIqFeedback[m].valid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void VecRegion::preEvalCrossWb() {
     if (in_reset) {
         io_toIntWb = {};
         io_toFpWb = {};
+        return;
+    }
+    if (!active_q_ && !eval_dirty_) {
+        if (!outputs_clean_) {
+            io_toIntWb = {};
+            io_toFpWb = {};
+        } else {
+            io_toIntWb.valid = false;
+            io_toFpWb[0].valid = false;
+            io_toFpWb[1].valid = false;
+        }
         return;
     }
     Valid<BackendRedirect> flushCopy{flushCopyValid_reg.read(), flushCopyBits_reg.read()};
@@ -298,6 +358,44 @@ void VecRegion::preEvalCrossWb() {
 }
 
 void VecRegion::evalComb() {
+    if (!in_reset && !active_q_ && !eval_dirty_ && !hasActiveInputs()) {
+        io_diffVl = vlRegFile.directRead(io_diffVlRat_0 & 0x1Fu);
+        if (!outputs_clean_) {
+            io_toVfPreg.fill({});
+            io_toV0Preg.fill({});
+            io_toVlPreg.fill({});
+            io_toIntWb = {};
+            io_toFpWb = {};
+            io_vsetVType = {};
+            io_vlIsZero = false;
+            io_vlIsVlmax = false;
+            io_wbToCtrlFull.fill({});
+            io_IQValidNumVec.fill(0);
+            for (size_t i = 0; i < 4; ++i) {
+                iqs_vec[i].io_enq[0].ready = true;
+                iqs_vec[i].io_enq[1].ready = true;
+                iqs_vec[i].io_deqIssue[0].valid = false;
+                iqs_vec[i].io_validCntDeqVec[0] = 0;
+            }
+            io_toMemVecExu[0] = {};
+            io_toMemVecExu[1] = {};
+            outputs_clean_ = true;
+        }
+        io_toMemVecExu[0].valid = false;
+        io_toMemVecExu[0].ready = io_toMemVecExuReady[0];
+        io_toMemVecExu[1].valid = false;
+        io_toMemVecExu[1].ready = io_toMemVecExuReady[1];
+        if (io_useDispatchPorts) {
+            io_fromDispatch_ready.fill(true);
+        }
+        vec_ready = true;
+        idle_skipped_comb_ = true;
+        return;
+    }
+    eval_dirty_ = true;
+    idle_skipped_comb_ = false;
+    outputs_clean_ = false;
+
     if (in_reset) {
         vec_ready = false;
     }
@@ -842,6 +940,10 @@ void VecRegion::evalComb() {
 }
 
 void VecRegion::posedge() {
+    if (!in_reset && idle_skipped_comb_ && !eval_dirty_) {
+        idle_skipped_comb_ = false;
+        return;
+    }
     for (auto& iq : iqs_vec) iq.posedge();
     vfRegFile.posedge(in_reset);
     v0RegFile.posedge(in_reset);
@@ -882,10 +984,21 @@ void VecRegion::posedge() {
         vfToIntValid_reg.posedge();
         vfToIntBits_reg.posedge();
     }
+    if (in_reset) {
+        active_q_ = true;
+        outputs_clean_ = false;
+    } else {
+        active_q_ = computeActiveQ();
+    }
+    eval_dirty_ = false;
+    idle_skipped_comb_ = false;
 }
 
 bool VecRegion::enqueueUop(const DynInstUop& uop, size_t iqIdx) {
     if (in_reset) return false;
+    eval_dirty_ = true;
+    idle_skipped_comb_ = false;
+    outputs_clean_ = false;
     auto& iq = iqs_vec[iqIdx & 3u];
     iq.io_enq[0].valid = true;
     iq.io_enq[0].bits.hasDispatchUop = false;

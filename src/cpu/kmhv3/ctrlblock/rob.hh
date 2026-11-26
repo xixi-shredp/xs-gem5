@@ -47,8 +47,8 @@ public:
     std::array<Valid<std::pair<uint8_t, uint8_t>>, RabCommitWidth> out_logicPhyRegMap{};
 
     // Sequential Registers
-    Reg<std::array<RabPtr, RenameWidth>> enqPtrVec_reg{};
-    Reg<std::array<RabPtr, RabCommitWidth>> deqPtrVec_reg{};
+    RegInit<std::array<RabPtr, RenameWidth>> enqPtrVec_reg{};
+    RegInit<std::array<RabPtr, RabCommitWidth>> deqPtrVec_reg{};
     Reg<RabPtr> walkPtr_reg{RabPtr(false, 0)};
     Reg<RabPtr> diffPtr_reg{RabPtr(false, 0)};
     SnapshotGenerator<RabPtr> walkPtrSnapshots{};
@@ -113,8 +113,8 @@ public:
     Reg<State> stateLastCycle_reg{S_IDLE};
     Reg<std::array<Entry, Size>> buf_reg{};
     std::array<RegEnable<uint8_t>, RabCommitWidth> readAddr_reg{};
-    Reg<std::array<VTypeBufPtr, RenameWidth>> enqPtrVec_reg{};
-    Reg<std::array<VTypeBufPtr, RabCommitWidth>> deqPtrVec_reg{};
+    RegInit<std::array<VTypeBufPtr, RenameWidth>> enqPtrVec_reg{};
+    RegInit<std::array<VTypeBufPtr, RabCommitWidth>> deqPtrVec_reg{};
     Reg<VTypeBufPtr> walkPtr_reg{VTypeBufPtr(false, 0)};
     SnapshotGenerator<VTypeBufPtr> walkPtrSnapshots{};
     SnapshotGenerator<RtlVType> walkVTypeSnapshots{};
@@ -383,8 +383,11 @@ public:
     SnapshotGenerator<std::array<RobPtr, CommitWidth>> snapshots_gen{};
 
     Reg<std::array<HwRobEntry, RobSize>> robEntries_reg{};
-    Reg<std::array<RobPtr, RenameWidth>> enqPtrVec_reg{};
-    Reg<std::array<RobPtr, CommitWidth>> deqPtrVec_reg{};
+    std::array<bool, RobSize> robEntries_dirty_mask_{};
+    std::array<uint16_t, RobSize> robEntries_dirty_list_{};
+    uint16_t robEntries_dirty_count_ = 0;
+    RegInit<std::array<RobPtr, RenameWidth>> enqPtrVec_reg{};
+    RegInit<std::array<RobPtr, CommitWidth>> deqPtrVec_reg{};
     Reg<std::array<RobPtr, CommitWidth>> walkPtrVec_reg{};
     Reg<std::array<RobPtr, CommitWidth>> walkingPtrVec_reg{};
     Reg<RobPtr> walkPtrTrue_reg{RobPtr(false, 0)};
@@ -433,8 +436,8 @@ public:
     RegEnable<bool> rabVecLoadExcpStrided_reg{false};
     RegEnable<bool> rabVecLoadExcpVlm_reg{false};
 
-    Reg<RabCommitIO> rabCommits_reg{};
-    Reg<VlCommitIO> vlCommits_reg{};
+    RegInit<RabCommitIO> rabCommits_reg{};
+    RegInit<VlCommitIO> vlCommits_reg{};
     Reg<uint8_t> lsq_lcommit_reg{0};
     Reg<uint8_t> lsq_scommit_reg{0};
     Reg<bool> lsq_commit_reg{false};
@@ -479,6 +482,9 @@ public:
 
     ROB();
     ~ROB() override = default;
+
+    bool legacy_mode = true;
+    void setLegacyMode(bool v) noexcept { legacy_mode = v; }
 
     void reset(bool rst) override;
     void evalComb() override;

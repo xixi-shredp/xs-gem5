@@ -48,6 +48,7 @@ CtrlBlock::CtrlBlock()
       lsq_enq_ctrl(std::make_unique<LsqEnqCtrl>()),
       redirect_gen(std::make_unique<RedirectGenerator>())
 {
+    rob->setLegacyMode(false);
     reset(true);
 }
 

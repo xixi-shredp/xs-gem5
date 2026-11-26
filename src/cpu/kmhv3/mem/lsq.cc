@@ -64,7 +64,7 @@ void LSQ::reset(bool rst) {
         legacy_vlq_count_ = 0;
         legacy_sq_count_  = 0;
 
-        vlq_ = {}; vlq_next_ = {};
+        vlq_ = {}; vlq_next_ = {}; vlq_dirty_.reset();
         vlq_enqPtr_ = {}; vlq_enqPtr_next_ = {};
         vlq_deqPtr_ = {}; vlq_deqPtr_next_ = {};
         vlq_lastCommitCount_ = vlq_lastCommitCount_next_ = 0;
@@ -81,14 +81,14 @@ void LSQ::reset(bool rst) {
         vlq_recoverStall_reg_  = vlq_recoverStall_next_  = false;
         vlq_empty_reg_         = vlq_empty_next_         = true;
 
-        rar_ = {}; rar_next_ = {};
+        rar_ = {}; rar_next_ = {}; rar_dirty_.reset();
         rar_freelist_.reset();
         rar_rel_d1_valid_ = rar_rel_d1_valid_next_ = false;
         rar_rel_d2_valid_ = rar_rel_d2_valid_next_ = false;
         rar_rel_d1_paddr_ = rar_rel_d1_paddr_next_ = 0;
         rar_rel_set_mask_.fill(false);
         rar_rel_set_mask_next_.fill(false);
-        raw_ = {}; raw_next_ = {};
+        raw_ = {}; raw_next_ = {}; raw_dirty_.reset();
         raw_freelist_.reset();
         raw_rb_s1_ = {}; raw_rb_s1_next_ = {};
         raw_rb_s2_ = {}; raw_rb_s2_next_ = {};
@@ -103,7 +103,7 @@ void LSQ::reset(bool rst) {
         raw_last2_acc_.fill(false); raw_last2_acc_next_.fill(false);
         raw_last2_idx_.fill(0);     raw_last2_idx_next_.fill(0);
 
-        lqr_ = {}; lqr_next_ = {};
+        lqr_ = {}; lqr_next_ = {}; lqr_dirty_.reset();
         lqr_freelist_.reset();
         lqr_seq_ = lqr_seq_next_ = 1;
         lqr_tlDLastValid_ = lqr_tlDLastValid_next_ = {};
@@ -126,7 +126,7 @@ void LSQ::reset(bool rst) {
         bypass_s1_ = {}; bypass_s1_next_ = {};
         bypass_s2_ = {}; bypass_s2_next_ = {};
 
-        vsq_ = {}; vsq_next_ = {};
+        vsq_ = {}; vsq_next_ = {}; vsq_dirty_.reset();
         vsq_enqPtr_ = {}; vsq_enqPtr_next_ = {};
         vsq_deqPtr_ = {}; vsq_deqPtr_next_ = {};
         vsq_preCommitPtr_ = {}; vsq_preCommitPtr_next_ = {};
@@ -145,7 +145,7 @@ void LSQ::reset(bool rst) {
         vsq_preCommitValid_reg_ = vsq_preCommitValid_next_ = false;
         vsq_preCommitSqPtr_reg_ = vsq_preCommitSqPtr_next_ = {};
 
-        psq_ = {}; psq_next_ = {};
+        psq_ = {}; psq_next_ = {}; psq_dirty_.reset();
         psq_stAddrReadyVec_.fill(false); psq_stAddrReadyVec_next_.fill(false);
         psq_stDataReadyVec_.fill(false); psq_stDataReadyVec_next_.fill(false);
         psq_deqPtr_ = {}; psq_deqPtr_next_ = {};
@@ -188,17 +188,17 @@ void LSQ::reset(bool rst) {
 void LSQ::evalComb() {
     if (in_reset_) return;
 
-    vlq_next_       = vlq_;
-    rar_next_       = rar_;
-    raw_next_       = raw_;
-    lqr_next_       = lqr_;
+    vlq_dirty_.rollback(vlq_next_, vlq_);
+    rar_dirty_.rollback(rar_next_, rar_);
+    raw_dirty_.rollback(raw_next_, raw_);
+    lqr_dirty_.rollback(lqr_next_, lqr_);
     lqr_s1_next_    = lqr_s1_;
     lqr_s2_next_    = lqr_s2_;
     lqr_coldCnt_next_ = lqr_coldCnt_;
     lqu_next_       = lqu_;
     lqu_s2_enq_next_ = {};
-    vsq_next_       = vsq_;
-    psq_next_       = psq_;
+    vsq_dirty_.rollback(vsq_next_, vsq_);
+    psq_dirty_.rollback(psq_next_, psq_);
     sq_fwd_s1_next_ = sq_fwd_s1_;
     sq_fwd_s2_next_ = sq_fwd_s2_;
 
@@ -212,11 +212,14 @@ void LSQ::evalComb() {
 
     // Cancel check on current redirect
     std::array<bool, VirtualLoadQueueSize> vlq_need_cancel{};
-    for (size_t i = 0; i < VirtualLoadQueueSize; ++i) {
-        vlq_need_cancel[i] = vlq_[i].allocated && robNeedFlush(vlq_[i].robIdx, redir);
-        if (vlq_need_cancel[i]) {
-            vlq_next_[i].allocated = false;
-            vlq_next_[i].committed = false;
+    if (redir.valid) {
+        for (size_t i = 0; i < VirtualLoadQueueSize; ++i) {
+            vlq_need_cancel[i] = vlq_[i].allocated && robNeedFlush(vlq_[i].robIdx, redir);
+            if (vlq_need_cancel[i]) {
+                vlq_dirty_.mark(i);
+                vlq_next_[i].allocated = false;
+                vlq_next_[i].committed = false;
+            }
         }
     }
     vlq_lastNeedCancel_next_ = vlq_need_cancel;
@@ -231,6 +234,7 @@ void LSQ::evalComb() {
         size_t idx = p.value;
         if (vlq_[idx].allocated && vlq_[idx].committed && (p != vlq_enqPtr_) && !vlq_need_cancel[idx]) {
             ++vlq_commit_cnt;
+            vlq_dirty_.mark(idx);
             vlq_next_[idx].allocated = false;
             vlq_next_[idx].committed = false;
         } else {
@@ -256,7 +260,9 @@ void LSQ::evalComb() {
     vlq_lastEnqCancel_next_ = vlq_enq_cancel_num;
 
     uint8_t cancel_pop = 0;
-    for (size_t i = 0; i < VirtualLoadQueueSize; ++i) if (vlq_lastNeedCancel_[i]) ++cancel_pop;
+    if (vlq_lastRedir_.valid) {
+        for (size_t i = 0; i < VirtualLoadQueueSize; ++i) if (vlq_lastNeedCancel_[i]) ++cancel_pop;
+    }
     vlq_redirectCancelCount_next_ = vlq_lastRedir_.valid
         ? static_cast<uint8_t>(cancel_pop + vlq_lastEnqCancel_)
         : vlq_redirectCancelCount_;
@@ -295,6 +301,7 @@ void LSQ::evalComb() {
         if (r.valid && (r.needAlloc & 1U) && !robNeedFlush(r.robIdx, redir)) {
             for (uint8_t e = 0; e < r.numLsElem; ++e) {
                 LqPtr120 lp = r.reqStartLqIdx + e;
+                vlq_dirty_.mark(lp.value);
                 vlq_next_[lp.value].allocated = true;
                 vlq_next_[lp.value].committed = false;
                 vlq_next_[lp.value].isvec     = MemFuTypeOH::isVLoad(r.fuType);
@@ -311,6 +318,7 @@ void LSQ::evalComb() {
                 if (io.ldvecFeedback[j].valid &&
                     vlq_[i].robIdx == io.ldvecFeedback[j].robIdx &&
                     vlq_[i].uopIdx == io.ldvecFeedback[j].uopIdx) {
+                    vlq_dirty_.mark(i);
                     vlq_next_[i].committed = true;
                 }
             }
@@ -325,6 +333,7 @@ void LSQ::evalComb() {
             if ((r.needAlloc & 2U)) {
                 VsqPtr128 vp = vsq_enqPtr_ + vsq_slot_off;
                 ++vsq_slot_off;
+                vsq_dirty_.mark(vp.value);
                 vsq_next_[vp.value].allocated   = true;
                 vsq_next_[vp.value].isVec       = MemFuTypeOH::isVStore(r.fuType);
                 vsq_next_[vp.value].vecMbCommit = false;
@@ -337,6 +346,7 @@ void LSQ::evalComb() {
                 for (uint8_t e = 0; e < r.numLsElem; ++e) {
                     MultiFlagSqPtr sp = r.reqStartSqIdx + e;
                     if (sp.withInPhysicalQueue(psq_deqPtr_)) {
+                        psq_dirty_.mark(sp.value);
                         psq_next_[sp.value] = PsqEntry{};
                         psq_next_[sp.value].robIdx = r.robIdx;
                     }
@@ -370,6 +380,7 @@ void LSQ::evalComb() {
         for (size_t i = 0; i < StoreQueueSize; ++i) {
             if (vsq_[i].allocated && robNeedFlush(vsq_[i].robIdx, vsq_redirBits_reg_)) {
                 vsq_need_cancel[i]       = true;
+                vsq_dirty_.mark(i);
                 vsq_next_[i].allocated   = false;
                 vsq_next_[i].isVec       = false;
                 vsq_next_[i].vecMbCommit = false;
@@ -394,6 +405,7 @@ void LSQ::evalComb() {
             ++vsq_retire_cnt;
             vsq_retire_reqs += ve.reqNum;
             vsq_deq_cancel[vp.value]     = true;
+            vsq_dirty_.mark(vp.value);
             vsq_next_[vp.value].allocated   = false;
             vsq_next_[vp.value].isVec       = false;
             vsq_next_[vp.value].vecMbCommit = false;
@@ -401,14 +413,20 @@ void LSQ::evalComb() {
     }
 
     // VirtualStoreQueue.scala:206-219 vector feedback from VSMergeBuffer (!needCancel && !deqCancel)
-    for (size_t i = 0; i < StoreQueueSize; ++i) {
-        if (vsq_[i].allocated && !vsq_need_cancel[i] && !vsq_deq_cancel[i]) {
-            for (int j = 0; j < 2; ++j) {
-                if (io.stvecFeedback[j].valid &&
-                    (io.stvecFeedback[j].isCommit || io.stvecFeedback[j].isFlush) &&
-                    vsq_[i].robIdx == io.stvecFeedback[j].robIdx &&
-                    vsq_[i].uopIdx == io.stvecFeedback[j].uopIdx) {
-                    vsq_next_[i].vecMbCommit = true;
+    const bool has_stvec_fb =
+        (io.stvecFeedback[0].valid && (io.stvecFeedback[0].isCommit || io.stvecFeedback[0].isFlush)) ||
+        (io.stvecFeedback[1].valid && (io.stvecFeedback[1].isCommit || io.stvecFeedback[1].isFlush));
+    if (has_stvec_fb) {
+        for (size_t i = 0; i < StoreQueueSize; ++i) {
+            if (vsq_[i].allocated && !vsq_need_cancel[i] && !vsq_deq_cancel[i]) {
+                for (int j = 0; j < 2; ++j) {
+                    if (io.stvecFeedback[j].valid &&
+                        (io.stvecFeedback[j].isCommit || io.stvecFeedback[j].isFlush) &&
+                        vsq_[i].robIdx == io.stvecFeedback[j].robIdx &&
+                        vsq_[i].uopIdx == io.stvecFeedback[j].uopIdx) {
+                        vsq_dirty_.mark(i);
+                        vsq_next_[i].vecMbCommit = true;
+                    }
                 }
             }
         }
@@ -492,6 +510,7 @@ void LSQ::evalComb() {
             MultiFlagSqPtr sp = psq_deqPtr_ + off;
             if (sp >= psq_redirPtr_d4_ && !psq_[i].committed) {
                 psq_need_cancel[i] = true;
+                psq_dirty_.mark(i);
                 psq_next_[i] = PsqEntry{};
             }
         }
@@ -502,6 +521,7 @@ void LSQ::evalComb() {
         const auto &sa = io.storeAddrIn[i];
         if (sa.valid && !psq_need_cancel[sa.sqIdx.value]) {
             uint8_t idx = sa.sqIdx.value;
+            psq_dirty_.mark(idx);
             auto &pe = psq_next_[idx];
             const bool is_cbo = !sa.isVec && LSUOp::isCboAll(sa.fuOpType);
             pe.robIdx      = sa.robIdx;
@@ -528,6 +548,7 @@ void LSQ::evalComb() {
         const auto &sr = io.storeAddrInRe[i];
         if (sr.valid && !psq_need_cancel[sr.sqIdx.value]) {
             uint8_t idx = sr.sqIdx.value;
+            psq_dirty_.mark(idx);
             auto &pe = psq_next_[idx];
             pe.hasException = pe.hasException || sr.af || sr.hasException;
             if (sr.isLastRequest) {
@@ -546,6 +567,7 @@ void LSQ::evalComb() {
         const auto &sd = io.storeDataIn[i];
         if (sd.valid && sd.sqIdx.withInPhysicalQueue(psq_deqPtr_) && !psq_need_cancel[sd.sqIdx.value]) {
             uint8_t idx = sd.sqIdx.value;
+            psq_dirty_.mark(idx);
             auto &pe = psq_next_[idx];
             pe.data_lo   = LSUOp::isCboZero(sd.fuOpType) ? 0ULL : sd.data;
             pe.data_hi   = LSUOp::isCboZero(sd.fuOpType) ? 0ULL : sd.data_hi;
@@ -562,6 +584,7 @@ void LSQ::evalComb() {
         MultiFlagSqPtr cp = psq_commitPtr_ + k;
         const auto &pe_ck = psq_[cp.value];
         if (!pe_ck.addrValid && !pe_ck.dataValid && (cp < vsq_toPhysRetirePtr_) && !psq_need_cancel[cp.value]) {
+            psq_dirty_.mark(cp.value);
             psq_next_[cp.value].vecInactive = true;
         }
     }
@@ -575,6 +598,7 @@ void LSQ::evalComb() {
         if ((((in_precommit || in_retired) && (cur_c != psq_upper) &&
               pe_cur.allValid && !pe_cur.waitStoreS2 && !pe_cur.hasException) ||
              pe_cur.vecInactive)) {
+            psq_dirty_.mark(cur_c.value);
             psq_next_[cur_c.value].committed = true;
             cur_c = cur_c + 1;
         } else {
@@ -912,6 +936,7 @@ void LSQ::evalComb() {
     psq_deqPtr_next_       = psq_deqPtr_ + total_deq_move;
     for (uint8_t m = 0; m < total_deq_move; ++m) {
         MultiFlagSqPtr fp = psq_deqPtr_ + m;
+        psq_dirty_.mark(fp.value);
         psq_next_[fp.value] = PsqEntry{};
     }
 
@@ -1114,6 +1139,7 @@ void LSQ::evalComb() {
     for (size_t i = 0; i < LoadQueueRARSize; ++i) {
         rar_rel_set_mask_next_[i] = rar_[i].allocated && io.release_valid && (rar_[i].ppaddr == rel1_ppaddr);
         if (rar_[i].allocated && (rar_[i].lqIdx <= vlq_deqPtr_ || robNeedFlush(rar_[i].robIdx, redir))) {
+            rar_dirty_.mark(i);
             rar_next_[i].allocated = false;
             rar_free_mask[i]       = true;
         }
@@ -1122,6 +1148,7 @@ void LSQ::evalComb() {
     // LoadQueueRAW.scala:196-203
     for (size_t i = 0; i < LoadQueueRAWSize; ++i) {
         if (raw_[i].allocated && (raw_[i].sqIdx <= ar_ptr || robNeedFlush(raw_[i].robIdx, redir))) {
+            raw_dirty_.mark(i);
             raw_next_[i].allocated = false;
             raw_free_mask[i]       = true;
         }
@@ -1132,19 +1159,23 @@ void LSQ::evalComb() {
     for (int w = 0; w < 3; ++w) {
         const auto &vq = io.ld_viol_query[w];
         if (vq.s3_revoke_last && rar_last_acc_[w] && rar_[rar_last_idx_[w]].allocated) {
+            rar_dirty_.mark(rar_last_idx_[w]);
             rar_next_[rar_last_idx_[w]].allocated = false;
             rar_free_mask[rar_last_idx_[w]]       = true;
         }
         if (vq.s3_revoke_last_last && rar_last2_acc_[w] && rar_[rar_last2_idx_[w]].allocated) {
+            rar_dirty_.mark(rar_last2_idx_[w]);
             rar_next_[rar_last2_idx_[w]].allocated = false;
             rar_free_mask[rar_last2_idx_[w]]       = true;
         }
         if (vq.s3_revoke_last && raw_last_acc_[w] && raw_[raw_last_idx_[w]].allocated) {
+            raw_dirty_.mark(raw_last_idx_[w]);
             raw_next_[raw_last_idx_[w]].allocated = false;
             raw_free_mask[raw_last_idx_[w]]       = true;
             raw_will_revoke[raw_last_idx_[w]]     = true;
         }
         if (vq.s3_revoke_last_last && raw_last2_acc_[w] && raw_[raw_last2_idx_[w]].allocated) {
+            raw_dirty_.mark(raw_last2_idx_[w]);
             raw_next_[raw_last2_idx_[w]].allocated = false;
             raw_free_mask[raw_last2_idx_[w]]       = true;
             raw_will_revoke[raw_last2_idx_[w]]     = true;
@@ -1192,6 +1223,7 @@ void LSQ::evalComb() {
                                         (vq.s2_data_valid &&
                                          ((rar_rel_d2_valid_ && ((vs2.s1_paddr >> 6) == (rar_rel_d1_paddr_ >> 6))) ||
                                           (io.release_valid && ((vs2.s1_paddr >> 6) == (io.release_paddr >> 6)))));
+                        rar_dirty_.mark(slot);
                         rar_next_[slot]       = RarEntry{true, init_rel, vs2.s1_lqIdx, vs2.s1_robIdx, req_ppaddr};
                         rar_last_acc_next_[w] = true;
                         rar_last_idx_next_[w] = slot;
@@ -1207,6 +1239,7 @@ void LSQ::evalComb() {
                     ++raw_req_off;
                     if (can_acc && slot < LoadQueueRAWSize) {
                         ++raw_num_alloc;
+                        raw_dirty_.mark(slot);
                         raw_next_[slot]       = RawEntry{true, vq.s2_data_valid, vs2.s1_lqIdx, vs2.s1_sqIdx, vs2.s1_robIdx,
                                                          vs2.s1_ftqPtr, vs2.s1_ftqOffset, vs2.s1_isRVC,
                                                          vs2.s1_paddr, vs2.s1_mask};
@@ -1223,6 +1256,7 @@ void LSQ::evalComb() {
     // LoadQueueRAR.sv:6998-7003: RegNext(releaseMmask & allocated & release1Cycle.valid) ORs on top of enqueue init_rel
     for (size_t i = 0; i < LoadQueueRARSize; ++i) {
         if (rar_rel_set_mask_[i]) {
+            rar_dirty_.mark(i);
             rar_next_[i].released = true;
         }
     }
@@ -1564,7 +1598,10 @@ void LSQ::evalComb() {
 
         // 7a. VLQ commit marking when load finishes without replay (and not uncache initial miss)
         if (!lw.rep_need_rep && lw.updateAddrValid && !lw.isvec && !flushed) {
-            vlq_next_[lw.lqIdx.value].committed = true;
+            if (lw.lqIdx.value < VirtualLoadQueueSize) {
+                vlq_dirty_.mark(lw.lqIdx.value);
+                vlq_next_[lw.lqIdx.value].committed = true;
+            }
         }
 
         // 7b. S1 stage into LoadQueueUncache s2_req (LoadQueueUncache.scala:335-356)
@@ -1635,6 +1672,7 @@ void LSQ::evalComb() {
     for (size_t j = 0; j < LoadQueueReplaySize; ++j) {
         if (!lqr_[j].allocated) continue;
         if (robNeedFlush(lqr_[j].robIdx, redir)) {
+            lqr_dirty_.mark(j);
             lqr_next_[j].allocated = false;
             lqr_free_mask[j]       = true;
             continue;
@@ -1690,6 +1728,7 @@ void LSQ::evalComb() {
             if (!raw_freelist_.empty() || lqr_[j].blockSqIdx <= ar_ptr) unblock = true;
         }
         if (unblock) {
+            lqr_dirty_.mark(j);
             lqr_next_[j].blocking = false;
         }
     }
@@ -1707,11 +1746,13 @@ void LSQ::evalComb() {
         if (lw.isLoadReplay) {
             if (!lw.rep_need_rep) {
                 if (lw.schedIndex < LoadQueueReplaySize) {
+                    lqr_dirty_.mark(lw.schedIndex);
                     lqr_next_[lw.schedIndex].allocated = false;
                     lqr_next_[lw.schedIndex].scheduled = false;
                     lqr_free_mask[lw.schedIndex]       = true;
                 }
             } else if (!need_enq && lw.schedIndex < LoadQueueReplaySize) {
+                lqr_dirty_.mark(lw.schedIndex);
                 lqr_next_[lw.schedIndex].scheduled = false;
             }
         }
@@ -1723,6 +1764,7 @@ void LSQ::evalComb() {
             if (new_enq) ++lqr_num_alloc;
 
             if (slot < LoadQueueReplaySize) {
+                lqr_dirty_.mark(slot);
                 auto &re = lqr_next_[slot];
                 re.allocated  = true;
                 re.scheduled  = false;
@@ -1927,6 +1969,7 @@ void LSQ::evalComb() {
             int best_j = (iss_oldest_j >= 0) ? iss_oldest_j : age_oldest_j;
             if (best_j >= 0) {
                 lqr_s1_next_[rem] = {true, static_cast<uint8_t>(best_j)};
+                lqr_dirty_.mark(static_cast<size_t>(best_j));
                 lqr_next_[best_j].scheduled = true;
             } else {
                 lqr_s1_next_[rem] = {false, 0};
@@ -1967,7 +2010,7 @@ void LSQ::evalComb() {
 void LSQ::posedge() {
     if (in_reset_) return;
 
-    vlq_                 = vlq_next_;
+    vlq_dirty_.commit(vlq_, vlq_next_);
     vlq_enqPtr_          = vlq_enqPtr_next_;
     vlq_deqPtr_          = vlq_deqPtr_next_;
     vlq_lastCommitCount_ = vlq_lastCommitCount_next_;
@@ -1983,13 +2026,13 @@ void LSQ::posedge() {
     vlq_recoverStall_reg_  = vlq_recoverStall_next_;
     vlq_empty_reg_         = vlq_empty_next_;
 
-    rar_         = rar_next_;
+    rar_dirty_.commit(rar_, rar_next_);
     rar_freelist_.posedge();
     rar_rel_d1_valid_ = rar_rel_d1_valid_next_;
     rar_rel_d2_valid_ = rar_rel_d2_valid_next_;
     rar_rel_d1_paddr_ = rar_rel_d1_paddr_next_;
     rar_rel_set_mask_ = rar_rel_set_mask_next_;
-    raw_         = raw_next_;
+    raw_dirty_.commit(raw_, raw_next_);
     raw_freelist_.posedge();
     raw_rb_s1_   = raw_rb_s1_next_;
     raw_rb_s2_   = raw_rb_s2_next_;
@@ -2004,7 +2047,7 @@ void LSQ::posedge() {
     raw_last2_acc_ = raw_last2_acc_next_;
     raw_last2_idx_ = raw_last2_idx_next_;
 
-    lqr_           = lqr_next_;
+    lqr_dirty_.commit(lqr_, lqr_next_);
     lqr_freelist_.posedge();
     lqr_seq_       = lqr_seq_next_;
     lqr_tlDLastValid_  = lqr_tlDLastValid_next_;
@@ -2025,7 +2068,7 @@ void LSQ::posedge() {
     bypass_s1_          = bypass_s1_next_;
     bypass_s2_          = bypass_s2_next_;
 
-    vsq_                    = vsq_next_;
+    vsq_dirty_.commit(vsq_, vsq_next_);
     vsq_enqPtr_             = vsq_enqPtr_next_;
     vsq_deqPtr_             = vsq_deqPtr_next_;
     vsq_preCommitPtr_       = vsq_preCommitPtr_next_;
@@ -2044,7 +2087,7 @@ void LSQ::posedge() {
     vsq_preCommitValid_reg_ = vsq_preCommitValid_next_;
     vsq_preCommitSqPtr_reg_ = vsq_preCommitSqPtr_next_;
 
-    psq_                   = psq_next_;
+    psq_dirty_.commit(psq_, psq_next_);
     psq_deqPtr_            = psq_deqPtr_next_;
     psq_rdataPtr_          = psq_rdataPtr_next_;
     psq_commitPtr_         = psq_commitPtr_next_;

@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
+#include <utility>
 
 #include "cpu/kmhv3/common/bundles.hh"
 #include "cpu/kmhv3/primitives/circular_queue_ptr.hh"
@@ -2208,6 +2210,29 @@ inline void evalL2RXDAT(bool valid, const chi::ChiDatFull& bits,
 // =============================================================================
 // 1:1 MSHR & MSHRCtl (MSHR.scala & MSHRCtl.scala)
 // =============================================================================
+template <typename T>
+struct L2RawSlot {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    union {
+        T v;
+    };
+    L2RawSlot() noexcept {}
+    ~L2RawSlot() noexcept {}
+};
+
+template <typename T, size_t N>
+struct L2RawArray {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    union Slot {
+        T v;
+        Slot() noexcept {}
+        ~Slot() noexcept {}
+    };
+    std::array<Slot, N> slots;
+    T& operator[](size_t i) noexcept { return slots[i].v; }
+    const T& operator[](size_t i) const noexcept { return slots[i].v; }
+};
+
 class L2MSHR {
 public:
     struct StatusOut {
@@ -2261,6 +2286,40 @@ private:
 
     Reg<bool> releaseNotSent_d1{false};
     Reg<bool> releaseNotSent_d2{false};
+    bool dirty_d_ = false;
+
+    void rollbackD() noexcept {
+        req_valid.d = req_valid.q;
+        req.d = req.q;
+        dirResult.d = dirResult.q;
+        state.d = state.q;
+        gotT.d = gotT.q;
+        gotDirty.d = gotDirty.q;
+        gotGrantData.d = gotGrantData.q;
+        probeDirty.d = probeDirty.q;
+        releaseDirty.d = releaseDirty.q;
+        beatCnt.d = beatCnt.q;
+        req_released_chiOpcode.d = req_released_chiOpcode.q;
+        req_released_likelyShared.d = req_released_likelyShared.q;
+        retryTimes.d = retryTimes.q;
+        backoffTimer.d = backoffTimer.q;
+        tgtid_rcompack.d = tgtid_rcompack.q;
+        txnid_rcompack.d = txnid_rcompack.q;
+        tgtid_wcompack.d = tgtid_wcompack.q;
+        txnid_wcompack.d = txnid_wcompack.q;
+        cbWrDataTraceTag.d = cbWrDataTraceTag.q;
+        srcid_retryack.d = srcid_retryack.q;
+        pcrdtype.d = pcrdtype.q;
+        gotRetryAck.d = gotRetryAck.q;
+        gotPCrdGrant.d = gotPCrdGrant.q;
+        denied.d = denied.q;
+        corrupt.d = corrupt.q;
+        mergeA.d = mergeA.q;
+        merge_task.d = merge_task.q;
+        merge_task.en = false;
+        releaseNotSent_d1.d = releaseNotSent_d1.q;
+        releaseNotSent_d2.d = releaseNotSent_d2.q;
+    }
 
     static uint8_t metaStateToChi(uint8_t st) noexcept {
         if (st == MetaState::INVALID) return chi::CohState::I;
@@ -2299,9 +2358,13 @@ public:
         merge_task.reset();
         releaseNotSent_d1.reset();
         releaseNotSent_d2.reset();
+        dirty_d_ = false;
     }
 
     [[nodiscard]] StatusOut computeStatus() const noexcept {
+        if (!req_valid.q) {
+            return StatusOut{};
+        }
         StatusOut st{};
         const auto& s = state.q;
         bool no_schedule = s.s_acquire && s.s_rprobe && s.s_pprobe && s.s_release &&
@@ -2324,6 +2387,12 @@ public:
     }
 
     [[nodiscard]] L2MSHRInfo computeMSHRInfo() const noexcept {
+        if (!req_valid.q) {
+            L2MSHRInfo info{};
+            info.blockRefill = !state.q.s_release || releaseNotSent_d1.q || releaseNotSent_d2.q;
+            info.w_replResp = state.q.w_replResp;
+            return info;
+        }
         L2MSHRInfo info{};
         const auto& r = req.q;
         const auto& dr = dirResult.q;
@@ -2391,6 +2460,14 @@ public:
                       bool& mp_dct_valid_out, bool& mp_cmometaw_valid_out,
                       bool& isEvict_out, bool& isWriteEvictOrEvict_out,
                       bool& pending_grant_valid_out) const noexcept {
+        if (!req_valid.q) {
+            txreq_valid = txrsp_valid = source_b_valid = mp_valid = false;
+            rcompack_valid_out = wcompack_valid_out = false;
+            mp_grant_valid_out = mp_release_valid_out = mp_cbwrdata_valid_out = false;
+            mp_probeack_valid_out = mp_dct_valid_out = mp_cmometaw_valid_out = false;
+            isEvict_out = isWriteEvictOrEvict_out = pending_grant_valid_out = false;
+            return;
+        }
         const auto& r = req.q;
         const auto& dr = dirResult.q;
         const auto& m = dr.meta;
@@ -2480,35 +2557,14 @@ public:
         mp_cmometaw_valid_out = mp_cmometaw_valid;
         pending_grant_valid_out = pending_grant_valid;
 
-        uint8_t respCacheState = metaChi;
-        if (snpToN || tagErr) respCacheState = chi::CohState::I;
-        else if (snpToB) respCacheState = r.snpHitReleaseToInval ? chi::CohState::I : chi::CohState::SC;
-        else if (chi::isSnpOnceX(req_chiOp)) {
-            if (r.snpHitReleaseToInval) respCacheState = chi::CohState::I;
-            else if (r.snpHitReleaseToClean) respCacheState = r.snpHitReleaseMeta.dirty ? chi::CohState::SC : metaChi;
-            else respCacheState = m.dirty ? chi::CohState::UD : metaChi;
-        } else if (chi::isSnpStashX(req_chiOp) || chi::isSnpQuery(req_chiOp)) {
-            respCacheState = m.dirty ? chi::CohState::UD : metaChi;
-        } else if (req_chiOp == chi::SnpOp::SnpCleanShared) {
-            respCacheState = MetaState::isT(m.state) ? chi::CohState::UC : metaChi;
+        if (txrsp_valid) {
+            std::construct_at(&txrsp_bits);
+            txrsp_bits.tgtID = wcompack_valid ? tgtid_wcompack.q : tgtid_rcompack.q;
+            txrsp_bits.srcID = 0;
+            txrsp_bits.txnID = wcompack_valid ? txnid_wcompack.q : txnid_rcompack.q;
+            txrsp_bits.opcode = chi::RspOp::CompAck;
+            txrsp_bits.traceTag = r.traceTag;
         }
-        bool respPassDirty = (hitDirtyOrWriteDirty && !tagErr && (
-            snpToB || req_chiOp == chi::SnpOp::SnpUnique || req_chiOp == chi::SnpOp::SnpUniqueStash ||
-            req_chiOp == chi::SnpOp::SnpCleanShared || req_chiOp == chi::SnpOp::SnpCleanInvalid ||
-            req_chiOp == chi::SnpOp::SnpPreferUnique)) ||
-            (hitWriteDirty && req_chiOp == chi::SnpOp::SnpOnceFwd);
-
-        uint8_t fwdCacheState = tagErr ? chi::CohState::I
-            : (chi::isSnpToBFwd(req_chiOp) ? chi::CohState::SC
-               : (chi::isSnpToNFwd(req_chiOp) ? chi::CohState::UC : chi::CohState::I));
-        bool fwdPassDirty = chi::isSnpToNFwd(req_chiOp) && hitDirtyOrWriteDirty && !tagErr;
-
-        txrsp_bits = chi::ChiRspFull{};
-        txrsp_bits.tgtID = wcompack_valid ? tgtid_wcompack.q : tgtid_rcompack.q;
-        txrsp_bits.srcID = 0;
-        txrsp_bits.txnID = wcompack_valid ? txnid_wcompack.q : txnid_rcompack.q;
-        txrsp_bits.opcode = chi::RspOp::CompAck;
-        txrsp_bits.traceTag = r.traceTag;
 
         bool isWriteCleanFull = req_cboClean;
         bool isWriteBackFull = !req_cboClean && !req_cboInval && MetaState::isT(m.state) && m.dirty;
@@ -2517,45 +2573,77 @@ public:
         isEvict_out = isEvict;
         isWriteEvictOrEvict_out = isWriteEvictOrEvict;
 
-        txreq_bits = chi::ChiReqFull{};
-        txreq_bits.qos = 0xEu;
-        txreq_bits.tgtID = (!s.s_reissue) ? srcid_retryack.q : 0u;
-        txreq_bits.txnID = id;
-        if (release_valid2) txreq_bits.opcode = req_released_chiOpcode.q;
-        else if (req_cboClean) txreq_bits.opcode = chi::ReqOp::CleanShared;
-        else if (req_cboFlush) txreq_bits.opcode = chi::ReqOp::CleanInvalid;
-        else if (req_cboInval) txreq_bits.opcode = chi::ReqOp::MakeInvalid;
-        else if (req_acquirePerm) txreq_bits.opcode = chi::ReqOp::MakeUnique;
-        else if (req_needT) txreq_bits.opcode = chi::ReqOp::ReadUnique;
-        else txreq_bits.opcode = chi::ReqOp::ReadNotSharedDirty;
+        if (txreq_valid) {
+            std::construct_at(&txreq_bits);
+            txreq_bits.qos = 0xEu;
+            txreq_bits.tgtID = (!s.s_reissue) ? srcid_retryack.q : 0u;
+            txreq_bits.txnID = id;
+            if (release_valid2) txreq_bits.opcode = req_released_chiOpcode.q;
+            else if (req_cboClean) txreq_bits.opcode = chi::ReqOp::CleanShared;
+            else if (req_cboFlush) txreq_bits.opcode = chi::ReqOp::CleanInvalid;
+            else if (req_cboInval) txreq_bits.opcode = chi::ReqOp::MakeInvalid;
+            else if (req_acquirePerm) txreq_bits.opcode = chi::ReqOp::MakeUnique;
+            else if (req_needT) txreq_bits.opcode = chi::ReqOp::ReadUnique;
+            else txreq_bits.opcode = chi::ReqOp::ReadNotSharedDirty;
 
-        uint64_t oa_tag = release_valid2 ? dr.tag : r.tag;
-        txreq_bits.addr = makeSliceAddress(oa_tag, r.set, 0);
-        txreq_bits.size = 6u;
-        txreq_bits.likelyshared = release_valid2 ? req_released_likelyShared.q : false;
-        txreq_bits.allowRetry = s.s_reissue;
-        txreq_bits.order = 0u;
-        txreq_bits.pCrdType = (!s.s_reissue) ? pcrdtype.q : 0u;
-        txreq_bits.expCompAck = release_valid2 ? (req_released_chiOpcode.q == chi::ReqOp::WriteEvictOrEvict) : (!cmo_cbo);
-        txreq_bits.memAttr.cacheable = true;
-        txreq_bits.memAttr.allocate = !release_valid2 || (!isEvict && !cmo_cbo);
-        txreq_bits.memAttr.device = false;
-        txreq_bits.memAttr.ewa = true;
-        txreq_bits.snpAttr = true;
-
-        source_b_bits = L2SourceBReq{};
-        source_b_bits.tag = dr.tag;
-        source_b_bits.set = dr.set;
-        source_b_bits.opcode = TLOp::Probe;
-        if (!s.s_pprobe) {
-            source_b_bits.param = snpToB ? TLPerm::toB : (snpToN ? TLPerm::toN : TLPerm::toT);
-        } else {
-            source_b_bits.param = ((req_get || req_cboClean) && dr.hit && m.state == MetaState::TRUNK)
-                                      ? TLPerm::toB : TLPerm::toN;
+            uint64_t oa_tag = release_valid2 ? dr.tag : r.tag;
+            txreq_bits.addr = makeSliceAddress(oa_tag, r.set, 0);
+            txreq_bits.size = 6u;
+            txreq_bits.likelyshared = release_valid2 ? req_released_likelyShared.q : false;
+            txreq_bits.allowRetry = s.s_reissue;
+            txreq_bits.order = 0u;
+            txreq_bits.pCrdType = (!s.s_reissue) ? pcrdtype.q : 0u;
+            txreq_bits.expCompAck = release_valid2 ? (req_released_chiOpcode.q == chi::ReqOp::WriteEvictOrEvict) : (!cmo_cbo);
+            txreq_bits.memAttr.cacheable = true;
+            txreq_bits.memAttr.allocate = !release_valid2 || (!isEvict && !cmo_cbo);
+            txreq_bits.memAttr.device = false;
+            txreq_bits.memAttr.ewa = true;
+            txreq_bits.snpAttr = true;
         }
-        source_b_bits.alias = m.alias;
 
-        mp_bits = L2TaskBundle{};
+        if (source_b_valid) {
+            std::construct_at(&source_b_bits);
+            source_b_bits.tag = dr.tag;
+            source_b_bits.set = dr.set;
+            source_b_bits.opcode = TLOp::Probe;
+            if (!s.s_pprobe) {
+                source_b_bits.param = snpToB ? TLPerm::toB : (snpToN ? TLPerm::toN : TLPerm::toT);
+            } else {
+                source_b_bits.param = ((req_get || req_cboClean) && dr.hit && m.state == MetaState::TRUNK)
+                                          ? TLPerm::toB : TLPerm::toN;
+            }
+            source_b_bits.alias = m.alias;
+        }
+
+        if (mp_valid) {
+        uint8_t respCacheState = metaChi;
+        bool respPassDirty = false;
+        uint8_t fwdCacheState = chi::CohState::I;
+        bool fwdPassDirty = false;
+        if (mp_probeack_valid || mp_dct_valid) {
+            if (snpToN || tagErr) respCacheState = chi::CohState::I;
+            else if (snpToB) respCacheState = r.snpHitReleaseToInval ? chi::CohState::I : chi::CohState::SC;
+            else if (chi::isSnpOnceX(req_chiOp)) {
+                if (r.snpHitReleaseToInval) respCacheState = chi::CohState::I;
+                else if (r.snpHitReleaseToClean) respCacheState = r.snpHitReleaseMeta.dirty ? chi::CohState::SC : metaChi;
+                else respCacheState = m.dirty ? chi::CohState::UD : metaChi;
+            } else if (chi::isSnpStashX(req_chiOp) || chi::isSnpQuery(req_chiOp)) {
+                respCacheState = m.dirty ? chi::CohState::UD : metaChi;
+            } else if (req_chiOp == chi::SnpOp::SnpCleanShared) {
+                respCacheState = MetaState::isT(m.state) ? chi::CohState::UC : metaChi;
+            }
+            respPassDirty = (hitDirtyOrWriteDirty && !tagErr && (
+                snpToB || req_chiOp == chi::SnpOp::SnpUnique || req_chiOp == chi::SnpOp::SnpUniqueStash ||
+                req_chiOp == chi::SnpOp::SnpCleanShared || req_chiOp == chi::SnpOp::SnpCleanInvalid ||
+                req_chiOp == chi::SnpOp::SnpPreferUnique)) ||
+                (hitWriteDirty && req_chiOp == chi::SnpOp::SnpOnceFwd);
+
+            fwdCacheState = tagErr ? chi::CohState::I
+                : (chi::isSnpToBFwd(req_chiOp) ? chi::CohState::SC
+                   : (chi::isSnpToNFwd(req_chiOp) ? chi::CohState::UC : chi::CohState::I));
+            fwdPassDirty = chi::isSnpToNFwd(req_chiOp) && hitDirtyOrWriteDirty && !tagErr;
+        }
+        std::construct_at(&mp_bits);
         if (mp_grant_valid) {
             L2TaskBundle g{};
             g.channel = r.channel;
@@ -2784,6 +2872,7 @@ public:
         }
         mp_bits.reqSource = r.reqSource;
         mp_bits.isKeyword = r.isKeyword;
+        }
     }
 
     void evalUpdate(uint8_t id,
@@ -2797,6 +2886,25 @@ public:
                     bool aMerge_valid, const L2TaskBundle& aMerge_bits,
                     const L2NestedWriteback& nestedwb,
                     bool& nestedwbData_out) {
+        nestedwbData_out = false;
+        const bool idle_no_events = !req_valid.q && !alloc_valid && !aMerge_valid &&
+                                    !c_resp_valid && !rxrsp_valid && !rxdat_valid &&
+                                    !replResp_valid && !pCrd_grant;
+        if (idle_no_events) {
+            if (dirty_d_) {
+                rollbackD();
+                dirty_d_ = false;
+            }
+            if (!releaseNotSent_d1.q && !releaseNotSent_d2.q && state.q.s_release) {
+                return;
+            }
+            releaseNotSent_d1.d = !state.q.s_release;
+            releaseNotSent_d2.d = releaseNotSent_d1.q;
+            dirty_d_ = true;
+            return;
+        }
+        dirty_d_ = true;
+
         bool n_req_valid = req_valid.q;
         L2TaskBundle n_req = req.q;
         L2DirResult n_dr = dirResult.q;
@@ -2825,11 +2933,12 @@ public:
         bool n_mergeA = mergeA.q;
 
         bool txreq_v = false, txrsp_v = false, sb_v = false, mp_v = false;
-        chi::ChiReqFull txreq_b{}; chi::ChiRspFull txrsp_b{}; L2SourceBReq sb_b{}; L2TaskBundle mp_b{};
+        L2RawSlot<chi::ChiReqFull> txreq_b; L2RawSlot<chi::ChiRspFull> txrsp_b;
+        L2RawSlot<L2SourceBReq> sb_b; L2RawSlot<L2TaskBundle> mp_b;
         bool rcomp_v = false, wcomp_v = false;
         bool mpg_v = false, mpr_v = false, mpcb_v = false, mppa_v = false, mpdct_v = false, mpcm_v = false;
         bool isEvict = false, isWEOE = false, pend_grant = false;
-        computeTasks(id, txreq_v, txreq_b, txrsp_v, txrsp_b, sb_v, sb_b, mp_v, mp_b,
+        computeTasks(id, txreq_v, txreq_b.v, txrsp_v, txrsp_b.v, sb_v, sb_b.v, mp_v, mp_b.v,
                      rcomp_v, wcomp_v, mpg_v, mpr_v, mpcb_v, mppa_v, mpdct_v, mpcm_v,
                      isEvict, isWEOE, pend_grant);
 
@@ -2890,10 +2999,10 @@ public:
             if (mpg_v) {
                 n_state.s_refill = true;
                 n_state.s_retry = true;
-                if (mp_b.opcode == TLOp::CBOAck) n_state.s_cmoresp = true;
+                if (mp_b.v.opcode == TLOp::CBOAck) n_state.s_cmoresp = true;
             } else if (mpr_v) {
-                n_rel_op = mp_b.chiOpcode;
-                n_rel_ls = mp_b.likelyshared;
+                n_rel_op = mp_b.v.chiOpcode;
+                n_rel_ls = mp_b.v.likelyshared;
                 n_state.s_release = true;
                 n_state.s_cbwrdata = isEvict;
                 if (isEvict) {
@@ -3139,6 +3248,9 @@ public:
     }
 
     void posedge() {
+        if (!dirty_d_ && !req_valid.q && !releaseNotSent_d1.q && !releaseNotSent_d2.q) {
+            return;
+        }
         req_valid.posedge();
         req.posedge();
         dirResult.posedge();
@@ -3168,6 +3280,7 @@ public:
         merge_task.posedge();
         releaseNotSent_d1.posedge();
         releaseNotSent_d2.posedge();
+        dirty_d_ = false;
     }
 };
 
@@ -3190,10 +3303,13 @@ public:
         sourceB.reset();
     }
 
+    template <size_t... Is>
+    [[nodiscard]] std::array<L2MSHRInfo, MshrsAll> getMSHRInfoImpl(std::index_sequence<Is...>) const noexcept {
+        return {{ mshrs[Is].computeMSHRInfo()... }};
+    }
+
     [[nodiscard]] std::array<L2MSHRInfo, MshrsAll> getMSHRInfo() const noexcept {
-        std::array<L2MSHRInfo, MshrsAll> arr{};
-        for (size_t i = 0; i < MshrsAll; ++i) arr[i] = mshrs[i].computeMSHRInfo();
-        return arr;
+        return getMSHRInfoImpl(std::make_index_sequence<MshrsAll>{});
     }
 
     [[nodiscard]] std::array<L2PCrdQuery, MshrsAll> getPCrdQueries() const noexcept {
@@ -3247,10 +3363,10 @@ public:
                    uint64_t& b_address, L2Beat256& b_data,
                    ArbSnapshot& snap) {
         std::array<bool, MshrsAll> txreq_v{}, txrsp_v{}, sb_v{}, mp_v{};
-        std::array<chi::ChiReqFull, MshrsAll> txreq_b{};
-        std::array<chi::ChiRspFull, MshrsAll> txrsp_b{};
-        std::array<L2SourceBReq, MshrsAll> sb_b{};
-        std::array<L2TaskBundle, MshrsAll> mp_b{};
+        L2RawArray<chi::ChiReqFull, MshrsAll> txreq_b;
+        L2RawArray<chi::ChiRspFull, MshrsAll> txrsp_b;
+        L2RawArray<L2SourceBReq, MshrsAll> sb_b;
+        L2RawArray<L2TaskBundle, MshrsAll> mp_b;
 
         for (size_t i = 0; i < MshrsAll; ++i) {
             bool rc = false, wc = false, g = false, rl = false, cb = false, pa = false, dc = false, cm = false;
@@ -5120,13 +5236,30 @@ private:
     std::array<Entry, MmioEntries> entries{};
     TwoLevelRRArbiterN<MmioEntries> txreqArb;
 
+    bool active_q_ = false;
+    bool eval_dirty_ = false;
+    bool idle_skipped_comb_ = false;
+    bool outputs_clean_ = false;
+
+    [[nodiscard]] bool computeActiveQ() const noexcept {
+        for (const auto& e : entries) {
+            if (!e.reqReady()) return true;
+        }
+        return false;
+    }
+
 public:
     void reset() {
         for (auto& e : entries) e.reset();
         txreqArb.reset();
+        active_q_ = false;
+        eval_dirty_ = false;
+        idle_skipped_comb_ = false;
+        outputs_clean_ = false;
     }
 
     [[nodiscard]] std::array<L2PCrdQuery, MmioEntries> getPCrdQueries() const noexcept {
+        if (!active_q_) return {};
         std::array<L2PCrdQuery, MmioEntries> arr{};
         for (size_t i = 0; i < MmioEntries; ++i) arr[i] = entries[i].pCrdQuery();
         return arr;
@@ -5138,6 +5271,40 @@ public:
                   bool rx_rsp_valid, const chi::ChiRspFull& rx_rsp_bits, bool& rx_rsp_ready,
                   bool rx_dat_valid, const chi::ChiDatFull& rx_dat_bits, bool& rx_dat_ready,
                   const std::array<bool, MmioEntries>& pCrd_grants) {
+        bool any_pcrd_grant = false;
+        for (bool g : pCrd_grants) {
+            if (g) {
+                any_pcrd_grant = true;
+                break;
+            }
+        }
+        if (!active_q_ && !eval_dirty_ && !bus.a_valid && !rx_rsp_valid && !rx_dat_valid && !any_pcrd_grant) {
+            bus.a_ready = true;
+            tx_req_valid = false;
+            tx_dat_valid = false;
+            bus.d_valid = false;
+            bus.d_opcode = 0;
+            bus.d_param = 0;
+            bus.d_size = 0;
+            bus.d_source = 0;
+            bus.d_sink = false;
+            bus.d_denied = false;
+            bus.d_data = 0;
+            bus.d_corrupt = false;
+            rx_rsp_ready = true;
+            rx_dat_ready = false;
+            if (!outputs_clean_) {
+                tx_req_bits = chi::ChiReqFull{};
+                tx_dat_bits = chi::ChiDatFull{};
+                outputs_clean_ = true;
+            }
+            idle_skipped_comb_ = true;
+            return;
+        }
+        eval_dirty_ = true;
+        idle_skipped_comb_ = false;
+        outputs_clean_ = false;
+
         bool any_ready = false;
         size_t selIdx = 0;
         bool waitOnRR = false;
@@ -5231,8 +5398,15 @@ public:
     }
 
     void posedge() {
+        if (idle_skipped_comb_ && !eval_dirty_) {
+            idle_skipped_comb_ = false;
+            return;
+        }
         for (auto& e : entries) e.posedge();
         txreqArb.posedge();
+        eval_dirty_ = false;
+        idle_skipped_comb_ = false;
+        active_q_ = computeActiveQ();
     }
 };
 

@@ -806,6 +806,14 @@ public:
 
     void evalComb(bool in_valid, const std::array<uint32_t, FlitWords>& in_flit,
                   bool lcrdv, uint8_t link_state, bool& in_ready_out) {
+        evalCombLazy(in_valid, [&]() -> const std::array<uint32_t, FlitWords>& {
+            return in_flit;
+        }, lcrdv, link_state, in_ready_out);
+    }
+
+    template <typename PackFn>
+    void evalCombLazy(bool in_valid, PackFn&& pack_fn,
+                      bool lcrdv, uint8_t link_state, bool& in_ready_out) {
         in_ready_out = inReady(link_state);
         bool acceptLCredit = lcrdv && (link_state != chi::LinkState::STOP);
         bool returnLCreditValid = !in_valid && (link_state == chi::LinkState::DEACTIVATE) && (lcreditPool.q != 0u);
@@ -820,8 +828,12 @@ public:
         lcreditPool.d = next_pool;
         out_flitpend.d = true;
         out_flitv.d = fire_flit;
-        std::array<uint32_t, FlitWords> zero_flit{};
-        out_flit.update(in_valid ? in_flit : zero_flit, fire_flit);
+        static constexpr std::array<uint32_t, FlitWords> zero_flit{};
+        if (fire_flit && in_valid) {
+            out_flit.update(pack_fn(), true);
+        } else {
+            out_flit.update(zero_flit, fire_flit);
+        }
     }
 
     void posedge() {
@@ -856,7 +868,6 @@ public:
                   bool& out_valid, TFlit& out_bits) {
         bool enableLCredit = (link_state == chi::LinkState::RUN);
         bool accept = (lcreditInflight.q != 0u) && in_flitv;
-        TFlit unpacked = TFlit::unpack(in_flit_raw);
 
         bool lcreditOut = false;
         if constexpr (Blocking) {
@@ -867,15 +878,26 @@ public:
 
             bool q_enq_ready = false, q_dv = false;
             TFlit q_db{};
-            queue.evalComb(accept, unpacked, q_deq_ready, q_enq_ready, q_dv, q_db);
+            if (accept) {
+                TFlit unpacked = TFlit::unpack(in_flit_raw);
+                queue.evalComb(true, unpacked, q_deq_ready, q_enq_ready, q_dv, q_db);
+            } else {
+                static const TFlit empty_flit{};
+                queue.evalComb(false, empty_flit, q_deq_ready, q_enq_ready, q_dv, q_db);
+            }
 
             lcreditOut = (lcreditPool.q > queue.count()) && enableLCredit;
             out_valid = q_dv && (q_db.opcode != 0u);
             out_bits = q_db;
         } else {
             lcreditOut = (lcreditPool.q > 0u) && enableLCredit && out_ready;
-            out_valid = accept && (unpacked.opcode != 0u);
-            out_bits = unpacked;
+            if (accept) {
+                TFlit unpacked = TFlit::unpack(in_flit_raw);
+                out_valid = (unpacked.opcode != 0u);
+                out_bits = unpacked;
+            } else {
+                out_valid = false;
+            }
         }
 
         uint8_t next_in = lcreditInflight.q;
@@ -1046,21 +1068,29 @@ public:
     }
 
     void evalComb(uint16_t nodeID, ChiPortPins& pins,
-                  bool txreq_valid, chi::ChiReqFull txreq_bits, bool& txreq_ready,
-                  bool txrsp_valid, chi::ChiRspFull txrsp_bits, bool& txrsp_ready,
-                  bool txdat_valid, chi::ChiDatFull txdat_bits, bool& txdat_ready,
+                  bool txreq_valid, const chi::ChiReqFull& txreq_bits, bool& txreq_ready,
+                  bool txrsp_valid, const chi::ChiRspFull& txrsp_bits, bool& txrsp_ready,
+                  bool txdat_valid, const chi::ChiDatFull& txdat_bits, bool& txdat_ready,
                   bool rxsnp_ready, bool& rxsnp_valid, chi::ChiSnpFull& rxsnp_bits,
                   bool rxrsp_ready, bool& rxrsp_valid, chi::ChiRspFull& rxrsp_bits,
                   bool rxdat_ready, bool& rxdat_valid, chi::ChiDatFull& rxdat_bits) {
         syncOutputs(pins);
 
-        txreq_bits.srcID = nodeID & 0x7FFu;
-        txrsp_bits.srcID = nodeID & 0x7FFu;
-        txdat_bits.srcID = nodeID & 0x7FFu;
-
-        txreq_link.evalComb(txreq_valid, txreq_bits.pack(), pins.tx_req_lcrdv, txState.q, txreq_ready);
-        txrsp_link.evalComb(txrsp_valid, txrsp_bits.pack(), pins.tx_rsp_lcrdv, txState.q, txrsp_ready);
-        txdat_link.evalComb(txdat_valid, txdat_bits.pack(), pins.tx_dat_lcrdv, txState.q, txdat_ready);
+        txreq_link.evalCombLazy(txreq_valid, [&]() {
+            auto b = txreq_bits;
+            b.srcID = nodeID & 0x7FFu;
+            return b.pack();
+        }, pins.tx_req_lcrdv, txState.q, txreq_ready);
+        txrsp_link.evalCombLazy(txrsp_valid, [&]() {
+            auto b = txrsp_bits;
+            b.srcID = nodeID & 0x7FFu;
+            return b.pack();
+        }, pins.tx_rsp_lcrdv, txState.q, txrsp_ready);
+        txdat_link.evalCombLazy(txdat_valid, [&]() {
+            auto b = txdat_bits;
+            b.srcID = nodeID & 0x7FFu;
+            return b.pack();
+        }, pins.tx_dat_lcrdv, txState.q, txdat_ready);
 
         rxsnp_link.evalComb(pins.rx_snp_flitv, pins.rx_snp_flit, rxsnp_ready, rxState.q, rxsnp_valid, rxsnp_bits);
         rxrsp_link.evalComb(pins.rx_rsp_flitv, pins.rx_rsp_flit, rxrsp_ready, rxState.q, rxrsp_valid, rxrsp_bits);

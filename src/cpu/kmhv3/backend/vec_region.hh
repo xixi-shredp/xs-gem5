@@ -116,6 +116,13 @@ public:
 private:
     bool in_reset = true;
     bool vec_ready = true;
+    bool active_q_ = true;
+    bool eval_dirty_ = false;
+    bool idle_skipped_comb_ = false;
+    bool outputs_clean_ = false;
+
+    [[nodiscard]] bool computeActiveQ() const noexcept;
+    [[nodiscard]] bool hasActiveInputs() const noexcept;
 
     std::array<VecIQ, 4> iqs_vec{};
     VfPregFile vfRegFile{};

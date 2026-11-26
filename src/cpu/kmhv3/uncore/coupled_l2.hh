@@ -123,6 +123,7 @@ private:
 
     // Optional legacy adapter state (inactive unless request() is called)
     bool legacy_mode = false;
+    bool fast_tile_mode = false;
     struct LegacyPending {
         bool valid = false;
         size_t req_port = 0;
@@ -156,6 +157,8 @@ public:
     ~CoupledL2() = default;
 
     void setLLC(OpenLLC* l) noexcept { llc = l; }
+    void setFastTileMode(bool v) noexcept { fast_tile_mode = v; }
+    [[nodiscard]] bool isFastTileMode() const noexcept { return fast_tile_mode; }
 
     void reset(bool rst);
     void evalComb();

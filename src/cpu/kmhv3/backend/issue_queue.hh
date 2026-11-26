@@ -7,6 +7,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <type_traits>
 
 #include "cpu/kmhv3/backend/backend_bundles.hh"
 #include "cpu/kmhv3/backend/datapath.hh"
@@ -61,7 +63,7 @@ struct IQRespBundle {
 template <size_t NumEntries, size_t NumEnq, size_t NumDeq>
 class IssueAgeDetector {
 private:
-    std::array<std::array<Reg<bool>, NumEntries>, NumEntries> age{};
+    std::array<std::array<ZeroReg<bool>, NumEntries>, NumEntries> age{};
 
     [[nodiscard]] bool getAge(size_t row, size_t col) const noexcept {
         if (row < col) return age[row][col].read();
@@ -77,7 +79,7 @@ public:
     IssueAgeDetector() {
         for (size_t i = 0; i < NumEntries; ++i)
             for (size_t j = 0; j < NumEntries; ++j)
-                age[i][j] = Reg<bool>(false);
+                age[i][j] = ZeroReg<bool>{};
     }
 
     void reset() {
@@ -275,6 +277,14 @@ public:
 
     MultiWakeupQueue() { reset(true); }
 
+    [[nodiscard]] bool isIdle() const noexcept {
+        return !in_reset &&
+               !p1_s1.read().valid &&
+               !p2_s1.read().valid && !p2_s2.read().valid &&
+               !p3_s1.read().valid && !p3_s2.read().valid && !p3_s3.read().valid &&
+               !lastConnect.read().valid;
+    }
+
     void reset(bool rst) override {
         in_reset = rst;
         if (rst) {
@@ -429,6 +439,8 @@ public:
         uint8_t issueTimer = 0;
         uint8_t deqPortIdx = 0;
     };
+    static_assert(std::is_trivially_copyable_v<EntryPayload>, "EntryPayload must be trivially copyable");
+    static_assert(std::is_trivially_destructible_v<EntryPayload>, "EntryPayload must be trivially destructible");
 
     struct DeqExtraBundle {
         std::array<uint8_t, 4> dataSources{0, 0, 0, 0};
@@ -559,19 +571,45 @@ public:
         io_deqReady.fill(true);
         for (size_t i = 0; i < NumEntries; ++i) {
             validRegs[i] = Reg<bool>(false);
-            entryRegs[i] = Reg<EntryPayload>(EntryPayload{});
+            entryRegs[i] = Reg<EntryPayload>{};
         }
         for (size_t e = 0; e < NumEnq; ++e) {
             enqDelayValidRegs[e] = Reg<bool>(false);
         }
         for (size_t d = 0; d < NumDeq; ++d) {
             deqValidRegs[d] = Reg<bool>(false);
-            deqIssueRegs[d] = Reg<DataPath::IntIQIssueIn>(DataPath::IntIQIssueIn{});
-            deqOg1Regs[d]   = Reg<DataPath::IntIQOg1PayloadIn>(DataPath::IntIQOg1PayloadIn{});
-            deqUopRegs[d]   = Reg<DynInstUop>(DynInstUop{});
-            deqExtraRegs[d] = Reg<DeqExtraBundle>(DeqExtraBundle{});
+            deqIssueRegs[d] = Reg<DataPath::IntIQIssueIn>{};
+            deqOg1Regs[d]   = Reg<DataPath::IntIQOg1PayloadIn>{};
+            deqUopRegs[d]   = Reg<DynInstUop>{};
+            deqExtraRegs[d] = Reg<DeqExtraBundle>{};
         }
         reset(true);
+    }
+
+    [[nodiscard]] bool isIdleForGate() const noexcept {
+        if (in_reset || !enqReady_reg.read()) return false;
+        for (size_t i = 0; i < NumEntries; ++i) {
+            if (validRegs[i].read()) return false;
+        }
+        for (size_t e = 0; e < NumEnq; ++e) {
+            if (enqDelayValidRegs[e].read()) return false;
+        }
+        for (size_t d = 0; d < NumDeq; ++d) {
+            if (deqValidRegs[d].read()) return false;
+            if (!wakeupQueues[d].isIdle()) return false;
+            if (fuBusyTables[d].rawTable() != 0u ||
+                intWbBusyTables[d].rawTable() != 0u ||
+                fpWbBusyTables[d].rawTable() != 0u) {
+                return false;
+            }
+        }
+        if (lrqStaValid_reg.read() || lrqStaOg1Fire_reg.read() || lrqStaOg1Cancel_reg.read() ||
+            lrqStdOg0Fire_reg.read() || lrqStdOg1Fire_reg.read() ||
+            lrqStdOg0Cancel_reg.read() || lrqStdOg1Cancel_reg.read() ||
+            loadWakeup_reg.read().valid) {
+            return false;
+        }
+        return true;
     }
 
     void configurePort(size_t deqIdx, uint64_t fuMask, uint8_t exuIdx, bool writesRC,
@@ -717,8 +755,10 @@ public:
         //    canIssueBypass (EntryBundles.scala:466); SimpEntry registers wakeup
         //    for the following cycle!
         // --------------------------------------------------------------------
-        std::array<EntryPayload, NumEntries> updatedEntries{};
-        std::array<EntryPayload, NumEntries> issueViewEntries{}; // view used if issued THIS cycle
+        alignas(EntryPayload) unsigned char updatedEntriesBuf[sizeof(EntryPayload) * NumEntries];
+        alignas(EntryPayload) unsigned char issueViewEntriesBuf[sizeof(EntryPayload) * NumEntries];
+        auto* updatedEntries   = reinterpret_cast<EntryPayload*>(updatedEntriesBuf);
+        auto* issueViewEntries = reinterpret_cast<EntryPayload*>(issueViewEntriesBuf); // view used if issued THIS cycle
         std::array<bool, NumEntries> entryAlive{};
         std::array<bool, NumEntries> entryFlushed{};
         std::array<bool, NumEntries> entryCanTrans{};
@@ -757,9 +797,16 @@ public:
         uint8_t validCount = 0;
         for (size_t i = 0; i < NumEntries; ++i) {
             bool v = validRegs[i].read();
+            if (!v) {
+                entryFlushed[i] = false;
+                entryAlive[i] = false;
+                entryCanTrans[i] = false;
+                entryCancelBypass[i] = false;
+                continue;
+            }
+            validCount++;
             EntryPayload entryReg = entryRegs[i].read();
             const bool wasIssued = entryReg.issued; // Pre-update .q state (EntryBundles.scala:38, Entries.scala:76)
-            if (v) validCount++;
 
             // Entries.scala:46-48: EnqEntry(isComp=true), SimpEntry(isComp=false), CompEntry(isComp=true)
             const bool isEnqSlot  = (i < NumEnq);
@@ -1117,8 +1164,8 @@ public:
 
             bool alive = v && !flushed && !dealloc;
             entryAlive[i] = alive;
-            updatedEntries[i] = nextCur;
-            issueViewEntries[i] = deqView;
+            new (&updatedEntries[i]) EntryPayload(nextCur);
+            new (&issueViewEntries[i]) EntryPayload(deqView);
             entryCanTrans[i] = alive && !wasIssued;
             entryCancelBypass[i] = cancelBypass;
 
@@ -1565,7 +1612,7 @@ public:
         std::array<bool, NumEntries> transEntryValid{};
         for (size_t i = 0; i < NumEntries; ++i) {
             regValid[i]        = validRegs[i].read();
-            regIssued[i]       = entryRegs[i].read().issued;
+            regIssued[i]       = regValid[i] ? entryRegs[i].read().issued : false;
             validForTrans[i]   = regValid[i] && !regIssued[i];
             transEntryValid[i] = regValid[i] && !entryFlushed[i] && !regIssued[i];
         }
@@ -1585,7 +1632,13 @@ public:
         };
 
         std::array<bool, NumEntries> nextValid = entryAlive;
-        std::array<EntryPayload, NumEntries> nextPayload = updatedEntries;
+        alignas(EntryPayload) unsigned char nextPayloadBuf[sizeof(EntryPayload) * NumEntries];
+        auto* nextPayload = reinterpret_cast<EntryPayload*>(nextPayloadBuf);
+        for (size_t i = 0; i < NumEntries; ++i) {
+            if (entryAlive[i]) {
+                new (&nextPayload[i]) EntryPayload(updatedEntries[i]);
+            }
+        }
         std::array<bool, NumEnq> enqTransSel{};
         enqTransSel.fill(false);
         uint32_t compNewEnqOH_0 = 0u, compNewEnqOH_1 = 0u;
@@ -1623,10 +1676,10 @@ public:
                 bool from1 = ((finalOH1 >> k) & 1u) != 0u;
                 if (from0 && transEntryValid[0]) {
                     nextValid[NumEnq + k] = true;
-                    nextPayload[NumEnq + k] = updatedEntries[0];
+                    new (&nextPayload[NumEnq + k]) EntryPayload(updatedEntries[0]);
                 } else if (from1 && NumEnq > 1 && transEntryValid[1]) {
                     nextValid[NumEnq + k] = true;
-                    nextPayload[NumEnq + k] = updatedEntries[1];
+                    new (&nextPayload[NumEnq + k]) EntryPayload(updatedEntries[1]);
                 }
             }
             compNewEnqOH_0 = transEntryValid[0] ? finalOH0 : 0u;
@@ -1658,10 +1711,10 @@ public:
                 bool from1 = ((finalOH1 >> k) & 1u) != 0u;
                 if (from0 && transEntryValid[0]) {
                     nextValid[NumEnq + k] = true;
-                    nextPayload[NumEnq + k] = updatedEntries[0];
+                    new (&nextPayload[NumEnq + k]) EntryPayload(updatedEntries[0]);
                 } else if (from1 && NumEnq > 1 && transEntryValid[1]) {
                     nextValid[NumEnq + k] = true;
-                    nextPayload[NumEnq + k] = updatedEntries[1];
+                    new (&nextPayload[NumEnq + k]) EntryPayload(updatedEntries[1]);
                 }
             }
             simpNewEnqOH_0 = transEntryValid[0] ? finalOH0 : 0u;
@@ -1755,24 +1808,25 @@ public:
 
             // Build compEnqVec(0..1) = Mux(enqCanTrans2Comp, enqEntryTransVec, Mux1H(simpDeqOH, simpEntryTransVec))
             bool compEnq0Valid = false, compEnq1Valid = false;
-            EntryPayload compEnq0Bits{}, compEnq1Bits{};
+            const EntryPayload* compEnq0Ptr = nullptr;
+            const EntryPayload* compEnq1Ptr = nullptr;
             if (enqCanTrans2Comp) {
                 compEnq0Valid = transEntryValid[0];
-                compEnq0Bits  = updatedEntries[0];
+                if (compEnq0Valid) compEnq0Ptr = &updatedEntries[0];
                 if constexpr (NumEnq > 1) {
                     compEnq1Valid = transEntryValid[1];
-                    compEnq1Bits  = updatedEntries[1];
+                    if (compEnq1Valid) compEnq1Ptr = &updatedEntries[1];
                 }
             } else {
                 if (simpDeqOH0 != 0u) {
                     size_t sk0 = static_cast<size_t>(std::countr_zero(simpDeqOH0));
                     compEnq0Valid = transEntryValid[NumEnq + sk0];
-                    compEnq0Bits  = updatedEntries[NumEnq + sk0];
+                    if (compEnq0Valid) compEnq0Ptr = &updatedEntries[NumEnq + sk0];
                 }
                 if (NumEnq > 1 && simpDeqOH1 != 0u) {
                     size_t sk1 = static_cast<size_t>(std::countr_zero(simpDeqOH1));
                     compEnq1Valid = transEntryValid[NumEnq + sk1];
-                    compEnq1Bits  = updatedEntries[NumEnq + sk1];
+                    if (compEnq1Valid) compEnq1Ptr = &updatedEntries[NumEnq + sk1];
                 }
             }
 
@@ -1782,10 +1836,10 @@ public:
                 bool sel1 = ((finalCompOH1 >> k) & 1u) != 0u;
                 if (sel0 && compEnq0Valid) {
                     nextValid[NumEnq + NumSimp + k] = true;
-                    nextPayload[NumEnq + NumSimp + k] = compEnq0Bits;
+                    new (&nextPayload[NumEnq + NumSimp + k]) EntryPayload(*compEnq0Ptr);
                 } else if (sel1 && compEnq1Valid) {
                     nextValid[NumEnq + NumSimp + k] = true;
-                    nextPayload[NumEnq + NumSimp + k] = compEnq1Bits;
+                    new (&nextPayload[NumEnq + NumSimp + k]) EntryPayload(*compEnq1Ptr);
                 }
             }
 
@@ -1795,10 +1849,10 @@ public:
                 bool sel1 = ((finalSimpOH1 >> k) & 1u) != 0u;
                 if (sel0 && transEntryValid[0]) {
                     nextValid[NumEnq + k] = true;
-                    nextPayload[NumEnq + k] = updatedEntries[0];
+                    new (&nextPayload[NumEnq + k]) EntryPayload(updatedEntries[0]);
                 } else if (sel1 && NumEnq > 1 && transEntryValid[1]) {
                     nextValid[NumEnq + k] = true;
-                    nextPayload[NumEnq + k] = updatedEntries[1];
+                    new (&nextPayload[NumEnq + k]) EntryPayload(updatedEntries[1]);
                 }
             }
 
@@ -1967,7 +2021,7 @@ public:
                 np.issueTimer = 0;
 
                 nextValid[e] = true;
-                nextPayload[e] = np;
+                new (&nextPayload[e]) EntryPayload(np);
                 enqDelayValidRegs[e].write(true);
                 enqAgeDet.enqOH[e] = (1u << e);
             } else {
@@ -1979,7 +2033,7 @@ public:
 
         for (size_t i = 0; i < NumEntries; ++i) {
             validRegs[i].write(nextValid[i]);
-            entryRegs[i].write(nextPayload[i]);
+            if (nextValid[i]) entryRegs[i].write(nextPayload[i]);
         }
 
         // IssueQueue.scala:1091-1104: GatedValidRegNext((!othersCanotIn || !enqHasValidRegNext) && !enqHasIssuedRegNext)
@@ -2055,9 +2109,14 @@ public:
             else ldCancelDelayed_regs[k].posedge();
         }
         for (size_t i = 0; i < NumEntries; ++i) {
-            if (in_reset) validRegs[i].reset();
-            else validRegs[i].posedge();
-            entryRegs[i].posedge();
+            if (in_reset) {
+                validRegs[i].reset();
+            } else {
+                validRegs[i].posedge();
+                if (validRegs[i].q) {
+                    entryRegs[i].posedge();
+                }
+            }
         }
         if (in_reset) {
             lrqStaValid_reg.reset();

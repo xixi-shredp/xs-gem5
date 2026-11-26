@@ -44,6 +44,13 @@ public:
 private:
     bool in_reset = true;
     bool fp_ready = true;
+    bool active_q_ = true;
+    bool eval_dirty_ = false;
+    bool idle_skipped_comb_ = false;
+    bool outputs_clean_ = false;
+
+    [[nodiscard]] bool computeActiveQ() const noexcept;
+    [[nodiscard]] bool hasActiveInputs() const noexcept;
 public:
     bool io_fpIQ0DpReady = true; // DataPath_1.sv:2253 io_fromFpIQ_0_0_ready_0
 private:

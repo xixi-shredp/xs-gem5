@@ -242,6 +242,12 @@ def makePathListAbsolute(path_list, root=GetLaunchDir()):
 # doesn't work (obviously!).
 BUILD_TARGETS[:] = makePathListAbsolute(BUILD_TARGETS)
 
+pgo_use_opt = GetOption('pgo_use')
+main['PGO_USE'] = (
+    abspath(os.path.join(GetLaunchDir(), expanduser(pgo_use_opt)))
+    if pgo_use_opt is not None else None
+)
+
 # Generate a list of the unique build roots and configs that the
 # collected targets reference.
 variant_paths = set()
@@ -477,8 +483,6 @@ for variant_path in variant_paths:
                              '-Wno-error=deprecated',
                              '-Wno-error=array-bounds',
                              '-Wno-array-bounds',
-                             '-Wno-error=stringop-overflow',
-                             '-Wno-stringop-overflow',
                             ])
 
     else:
@@ -499,6 +503,9 @@ for variant_path in variant_paths:
         if compareVersions(env['CXXVERSION'], "7") < 0:
             error('gcc version 7 or newer required.\n'
                   'Installed version:', env['CXXVERSION'])
+
+        env.Append(CCFLAGS=['-Wno-error=stringop-overflow',
+                            '-Wno-stringop-overflow'])
 
         with gem5_scons.Configure(env) as conf:
             # This warning has a false positive in the systemc in g++ 11.1.
@@ -532,8 +539,17 @@ for variant_path in variant_paths:
 
         # Set the Link-Time Optimization (LTO) flags if enabled.
         if GetOption('with_lto'):
-            for var in 'LTO_CCFLAGS', 'LTO_LINKFLAGS':
-                env[var] = ['-flto']
+            env['LTO_CCFLAGS'] = ['-flto=thin']
+            env['LTO_LINKFLAGS'] = [
+                '-flto=thin', f'-flto-jobs={min(GetOption("num_jobs"), 24)}']
+
+        env.Append(CCFLAGS=[
+            '-Wno-error=unused-variable',
+            '-Wno-error=unused-but-set-variable',
+            '-Wno-error=unused-private-field',
+            '-Wno-profile-instr-unprofiled',
+            '-Wno-profile-instr-out-of-date',
+        ])
 
         # clang has a few additional warnings that we disable.
         with gem5_scons.Configure(env) as conf:

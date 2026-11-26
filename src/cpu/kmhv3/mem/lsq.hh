@@ -2,6 +2,7 @@
 #define __CPU_KMHV3_MEM_LSQ_HH__
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include "cpu/kmhv3/primitives/reg.hh"
@@ -696,6 +697,54 @@ private:
     int  legacy_vlq_count_ = 0;
     int  legacy_sq_count_  = 0;
 
+    template <size_t Size>
+    struct DirtyBitset {
+        static constexpr size_t Words = (Size + 63U) / 64U;
+        std::array<uint64_t, Words> words{};
+
+        void reset() noexcept { words.fill(0); }
+
+        void mark(size_t idx) noexcept {
+            if (idx < Size) {
+                words[idx >> 6U] |= (1ULL << (idx & 63U));
+            }
+        }
+
+        template <typename EntryT>
+        void rollback(std::array<EntryT, Size>& next,
+                      const std::array<EntryT, Size>& cur) noexcept {
+            for (size_t w = 0; w < Words; ++w) {
+                uint64_t m = words[w];
+                if (m == 0) continue;
+                words[w] = 0;
+                const size_t base = w << 6U;
+                do {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
+                    const size_t idx = base + bit;
+                    next[idx] = cur[idx];
+                    m &= (m - 1U);
+                } while (m != 0);
+            }
+        }
+
+        template <typename EntryT>
+        void commit(std::array<EntryT, Size>& cur,
+                    const std::array<EntryT, Size>& next) noexcept {
+            for (size_t w = 0; w < Words; ++w) {
+                uint64_t m = words[w];
+                if (m == 0) continue;
+                words[w] = 0;
+                const size_t base = w << 6U;
+                do {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
+                    const size_t idx = base + bit;
+                    cur[idx] = next[idx];
+                    m &= (m - 1U);
+                } while (m != 0);
+            }
+        }
+    };
+
     // ------------------------------------------------------------------------
     // 1. VirtualLoadQueue (120 entries)
     // ------------------------------------------------------------------------
@@ -707,6 +756,7 @@ private:
         RobPtr352 robIdx    = {};
     };
     std::array<VlqEntry, VirtualLoadQueueSize> vlq_{}, vlq_next_{};
+    DirtyBitset<VirtualLoadQueueSize> vlq_dirty_{};
     LqPtr120 vlq_enqPtr_{}, vlq_enqPtr_next_{};
     LqPtr120 vlq_deqPtr_{}, vlq_deqPtr_next_{};
     uint8_t  vlq_lastCommitCount_ = 0, vlq_lastCommitCount_next_ = 0;
@@ -733,6 +783,7 @@ private:
         uint16_t  ppaddr    = 0;
     };
     std::array<RarEntry, LoadQueueRARSize> rar_{}, rar_next_{};
+    DirtyBitset<LoadQueueRARSize> rar_dirty_{};
     MemFreeList<LoadQueueRARSize, 3, 4, false> rar_freelist_{};
     bool     rar_rel_d1_valid_ = false, rar_rel_d1_valid_next_ = false;
     bool     rar_rel_d2_valid_ = false, rar_rel_d2_valid_next_ = false;
@@ -752,6 +803,7 @@ private:
         uint16_t       mask      = 0;
     };
     std::array<RawEntry, LoadQueueRAWSize> raw_{}, raw_next_{};
+    DirtyBitset<LoadQueueRAWSize> raw_dirty_{};
     MemFreeList<LoadQueueRAWSize, 3, 4, true> raw_freelist_{};
     // Exact 3-stage RAW rollback pipe (TotalSelectCycles = 3: store S1 -> s1 -> s2 -> s3)
     std::array<RollbackOutBundle, 2> raw_rb_s1_{}, raw_rb_s1_next_{};
@@ -817,6 +869,7 @@ private:
         uint64_t       enqSeq         = 0;
     };
     std::array<LqrEntry, LoadQueueReplaySize> lqr_{}, lqr_next_{};
+    DirtyBitset<LoadQueueReplaySize> lqr_dirty_{};
     MemFreeList<LoadQueueReplaySize, 3, 4> lqr_freelist_{};
     uint64_t lqr_seq_ = 1, lqr_seq_next_ = 1;
     std::array<bool, 2> lqr_tlDLastValid_{}, lqr_tlDLastValid_next_{};
@@ -900,6 +953,7 @@ private:
         MultiFlagSqPtr endSqIdx   = {};
     };
     std::array<VsqEntry, StoreQueueSize> vsq_{}, vsq_next_{};
+    DirtyBitset<StoreQueueSize> vsq_dirty_{};
     VsqPtr128      vsq_enqPtr_{}, vsq_enqPtr_next_{};
     VsqPtr128      vsq_deqPtr_{}, vsq_deqPtr_next_{};
     VsqPtr128      vsq_preCommitPtr_{}, vsq_preCommitPtr_next_{};
@@ -942,6 +996,7 @@ private:
         uint64_t  data_hi       = 0;
     };
     std::array<PsqEntry, StoreQueuePhysicalSize> psq_{}, psq_next_{};
+    DirtyBitset<StoreQueuePhysicalSize> psq_dirty_{};
     MultiFlagSqPtr psq_deqPtr_{}, psq_deqPtr_next_{};
     MultiFlagSqPtr psq_rdataPtr_{}, psq_rdataPtr_next_{};
     MultiFlagSqPtr psq_commitPtr_{}, psq_commitPtr_next_{};

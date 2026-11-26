@@ -542,12 +542,16 @@ void CoupledL2::evalComb() {
 }
 
 void CoupledL2::posedge() {
-    evalComb();
-    stepUnresetRegs();
     if (in_reset) {
+        evalComb();
+        stepUnresetRegs();
         evalComb();
         return;
     }
+    if (!fast_tile_mode) {
+        evalComb();
+    }
+    stepUnresetRegs();
 
     for (auto& s : slices) s.posedge();
     prefetcher.posedge();
@@ -569,7 +573,12 @@ void CoupledL2::posedge() {
     }
 
     // Refresh combinational output pins from newly updated .q registers
-    evalComb();
+    if (fast_tile_mode) {
+        linkMonitor.syncOutputs(chi);
+        l2Miss = io_l2Miss_REG.q;
+    } else {
+        evalComb();
+    }
 }
 
 // =============================================================================

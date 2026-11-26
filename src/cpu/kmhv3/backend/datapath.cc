@@ -75,7 +75,7 @@ DataPath::DataPath() {
     }
     for (size_t ch = 0; ch < NumIntExuCh; ++ch) {
         s1_toExuValid[ch] = Reg<bool>(false);
-        s1_toExuData[ch] = Reg<S1LatchedData>(S1LatchedData{});
+        s1_toExuData[ch] = Reg<S1LatchedData>{};
         s1_intRfBankRaddr[ch][0] = Reg<uint8_t>(0);
         s1_intRfBankRaddr[ch][1] = Reg<uint8_t>(0);
         io_toIntExu[ch].ready = true;

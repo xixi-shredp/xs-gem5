@@ -144,9 +144,9 @@ public:
     }
 
     void evalComb(bool in_reset, uint16_t entranceID, uint16_t nodeID, ChiPortPins& rn_pins,
-                  bool txsnp_valid, chi::ChiSnpFull txsnp_bits, bool& txsnp_ready,
-                  bool txrsp_valid, chi::ChiRspFull txrsp_bits, bool& txrsp_ready,
-                  bool txdat_valid, chi::ChiDatFull txdat_bits, bool& txdat_ready,
+                  bool txsnp_valid, const chi::ChiSnpFull& txsnp_bits, bool& txsnp_ready,
+                  bool txrsp_valid, const chi::ChiRspFull& txrsp_bits, bool& txrsp_ready,
+                  bool txdat_valid, const chi::ChiDatFull& txdat_bits, bool& txdat_ready,
                   bool rxreq_ready, bool& rxreq_valid, chi::ChiReqFull& rxreq_bits,
                   bool rxrsp_ready, bool& rxrsp_valid, chi::ChiRspFull& rxrsp_bits,
                   bool rxdat_ready, bool& rxdat_valid, chi::ChiDatFull& rxdat_bits,
@@ -161,17 +161,32 @@ public:
             rnID.update(0, false);
         }
 
-        if (!preserve_srcid) {
-            txsnp_bits.srcID = nodeID & 0x7FFu;
-            txrsp_bits.srcID = nodeID & 0x7FFu;
-            txdat_bits.srcID = nodeID & 0x7FFu;
-            txrsp_bits.tgtID = rnID.q & 0x7FFu;
-            txdat_bits.tgtID = rnID.q & 0x7FFu;
-        }
-
-        txsnp_link.evalComb(txsnp_valid, txsnp_bits.pack(), rn_pins.rx_snp_lcrdv, txState.q, txsnp_ready);
-        txrsp_link.evalComb(txrsp_valid, txrsp_bits.pack(), rn_pins.rx_rsp_lcrdv, txState.q, txrsp_ready);
-        txdat_link.evalComb(txdat_valid, txdat_bits.pack(), rn_pins.rx_dat_lcrdv, txState.q, txdat_ready);
+        txsnp_link.evalCombLazy(txsnp_valid, [&]() {
+            if (!preserve_srcid) {
+                auto b = txsnp_bits;
+                b.srcID = nodeID & 0x7FFu;
+                return b.pack();
+            }
+            return txsnp_bits.pack();
+        }, rn_pins.rx_snp_lcrdv, txState.q, txsnp_ready);
+        txrsp_link.evalCombLazy(txrsp_valid, [&]() {
+            if (!preserve_srcid) {
+                auto b = txrsp_bits;
+                b.srcID = nodeID & 0x7FFu;
+                b.tgtID = rnID.q & 0x7FFu;
+                return b.pack();
+            }
+            return txrsp_bits.pack();
+        }, rn_pins.rx_rsp_lcrdv, txState.q, txrsp_ready);
+        txdat_link.evalCombLazy(txdat_valid, [&]() {
+            if (!preserve_srcid) {
+                auto b = txdat_bits;
+                b.srcID = nodeID & 0x7FFu;
+                b.tgtID = rnID.q & 0x7FFu;
+                return b.pack();
+            }
+            return txdat_bits.pack();
+        }, rn_pins.rx_dat_lcrdv, txState.q, txdat_ready);
 
         rxreq_link.evalComb(rn_pins.tx_req_flitv, rn_pins.tx_req_flit, rxreq_ready, rxState.q, rxreq_valid, rxreq_bits);
         rxrsp_link.evalComb(rn_pins.tx_rsp_flitv, rn_pins.tx_rsp_flit, rxrsp_ready, rxState.q, rxrsp_valid, rxrsp_bits);
@@ -264,22 +279,29 @@ public:
     }
 
     void evalComb(bool in_reset, uint16_t nodeID, ChiPortPins& sn_pins,
-                  bool txreq_valid, chi::ChiReqFull txreq_bits, bool& txreq_ready,
-                  bool txdat_valid, chi::ChiDatFull txdat_bits, bool& txdat_ready,
+                  bool txreq_valid, const chi::ChiReqFull& txreq_bits, bool& txreq_ready,
+                  bool txdat_valid, const chi::ChiDatFull& txdat_bits, bool& txdat_ready,
                   bool rxrsp_ready, bool& rxrsp_valid, chi::ChiRspFull& rxrsp_bits,
                   bool rxdat_ready, bool& rxdat_valid, chi::ChiDatFull& rxdat_bits,
                   bool preserve_srcid = false) {
         syncOutputs(in_reset, sn_pins);
 
-        if (!preserve_srcid) {
-            bool req_mmio = ((txreq_bits.txnID >> 11) & 1u) != 0u;
-            if (!req_mmio) txreq_bits.srcID = nodeID & 0x7FFu;
-            bool dat_mmio = ((txdat_bits.txnID >> 11) & 1u) != 0u;
-            if (!dat_mmio) txdat_bits.srcID = nodeID & 0x7FFu;
-        }
-
-        txreq_link.evalComb(txreq_valid, txreq_bits.pack(), sn_pins.tx_req_lcrdv, txState.q, txreq_ready);
-        txdat_link.evalComb(txdat_valid, txdat_bits.pack(), sn_pins.tx_dat_lcrdv, txState.q, txdat_ready);
+        txreq_link.evalCombLazy(txreq_valid, [&]() {
+            if (!preserve_srcid && (((txreq_bits.txnID >> 11) & 1u) == 0u)) {
+                auto b = txreq_bits;
+                b.srcID = nodeID & 0x7FFu;
+                return b.pack();
+            }
+            return txreq_bits.pack();
+        }, sn_pins.tx_req_lcrdv, txState.q, txreq_ready);
+        txdat_link.evalCombLazy(txdat_valid, [&]() {
+            if (!preserve_srcid && (((txdat_bits.txnID >> 11) & 1u) == 0u)) {
+                auto b = txdat_bits;
+                b.srcID = nodeID & 0x7FFu;
+                return b.pack();
+            }
+            return txdat_bits.pack();
+        }, sn_pins.tx_dat_lcrdv, txState.q, txdat_ready);
 
         rxrsp_link.evalComb(sn_pins.rx_rsp_flitv, sn_pins.rx_rsp_flit, rxrsp_ready, rxState.q, rxrsp_valid, rxrsp_bits);
         rxdat_link.evalComb(sn_pins.rx_dat_flitv, sn_pins.rx_dat_flit, rxdat_ready, rxState.q, rxdat_valid, rxdat_bits);
@@ -377,9 +399,9 @@ public:
                   bool rxdat_ready, bool& rxdat_valid, chi::ChiDatFull& rxdat_bits) {
         syncOutputs(in_reset, out_pins);
 
-        txreq_link.evalComb(txreq_valid, txreq_bits.pack(), out_pins.tx_req_lcrdv, txState.q, txreq_ready);
-        txrsp_link.evalComb(txrsp_valid, txrsp_bits.pack(), out_pins.tx_rsp_lcrdv, txState.q, txrsp_ready);
-        txdat_link.evalComb(txdat_valid, txdat_bits.pack(), out_pins.tx_dat_lcrdv, txState.q, txdat_ready);
+        txreq_link.evalCombLazy(txreq_valid, [&]() { return txreq_bits.pack(); }, out_pins.tx_req_lcrdv, txState.q, txreq_ready);
+        txrsp_link.evalCombLazy(txrsp_valid, [&]() { return txrsp_bits.pack(); }, out_pins.tx_rsp_lcrdv, txState.q, txrsp_ready);
+        txdat_link.evalCombLazy(txdat_valid, [&]() { return txdat_bits.pack(); }, out_pins.tx_dat_lcrdv, txState.q, txdat_ready);
 
         rxsnp_link.evalComb(out_pins.rx_snp_flitv, out_pins.rx_snp_flit, rxsnp_ready, rxState.q, rxsnp_valid, rxsnp_bits);
         rxrsp_link.evalComb(out_pins.rx_rsp_flitv, out_pins.rx_rsp_flit, rxrsp_ready, rxState.q, rxrsp_valid, rxrsp_bits);
@@ -515,6 +537,8 @@ public:
         buf_task.reset();
         buf_data.reset();
     }
+
+    [[nodiscard]] bool isActive() const noexcept { return beatValids.q != 0u; }
 
     [[nodiscard]] bool inReady(bool out_dat_ready) const noexcept {
         bool valid = (beatValids.q != 0u);
@@ -735,6 +759,31 @@ private:
     LLCTxDatModule txdatUp;
     LLCTxDatModule txdatDown;
 
+    bool active_q_ = true;
+    bool eval_dirty_ = false;
+    bool idle_skipped_comb_ = false;
+    bool outputs_clean_ = false;
+
+    [[nodiscard]] bool computeActiveQ() const noexcept {
+        if (!selfResetFinish.q || !cliResetFinish.q) return true;
+        if (dir_s2.q.valid || dir_s3.q.valid) return true;
+        if (task_s2_v.q || task_s3_v.q || task_s4_v.q || task_s5_v.q || task_s6_v.q) return true;
+        if (cleanSelfDirty_s5.q || cleanSelfDirty_s6.q) return true;
+        if (ds_ren_d1.q || ds_read_wb_d1.q || refill_rd_s2_d1.q || mem_bypass_v.q) return true;
+        if (p_self_mwen || p_self_twen || p_self_rwen || p_cli_mwen || p_cli_twen || p_ds_sram_wen) return true;
+        if (txdatUp.isActive() || txdatDown.isActive()) return true;
+        for (const auto& e : req_buf) {
+            if (e.q.valid) return true;
+        }
+        for (size_t i = 0; i < MshrsAll; ++i) {
+            if (refill_buf[i].q.valid || mem_buf[i].q.valid ||
+                resp_buf[i].q.valid || snp_buf[i].q.valid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // SubDirectory_1.sv 16-way PLRU exact helpers
     static uint8_t getPlruWay16(uint16_t s) noexcept {
         bool b3 = ((s >> 14) & 1u) != 0u;
@@ -885,12 +934,18 @@ public:
         p_self_mwen = p_self_twen = p_self_rwen = false;
         p_cli_mwen = p_cli_twen = false;
         p_ds_sram_wen = false;
+
+        active_q_ = true;
+        eval_dirty_ = false;
+        idle_skipped_comb_ = false;
+        outputs_clean_ = false;
     }
 
     [[nodiscard]] bool isResetDone() const noexcept { return selfResetFinish.q && cliResetFinish.q; }
     [[nodiscard]] uint16_t getResetIdx() const noexcept { return selfResetIdx.q; }
     [[nodiscard]] uint8_t getSnpMask() const noexcept { return 1u; }
     [[nodiscard]] bool hasL3Miss() const noexcept {
+        if (!active_q_) return false;
         for (const auto& r : resp_buf) {
             if (r.q.valid && r.q.is_miss) return true;
         }
@@ -908,6 +963,46 @@ public:
                   bool sn_txdat_ready, bool& sn_txdat_valid, chi::ChiDatFull& sn_txdat_bits,
                   bool sn_rxrsp_valid, const chi::ChiRspFull& sn_rxrsp_bits, bool& sn_rxrsp_ready,
                   bool sn_rxdat_valid, const chi::ChiDatFull& sn_rxdat_bits, bool& sn_rxdat_ready) {
+        const bool has_inputs = rn_txreq_valid || rn_txrsp_valid || rn_txdat_valid ||
+                                sn_rxrsp_valid || sn_rxdat_valid;
+        if (!active_q_ && !eval_dirty_ && !has_inputs) {
+            rn_txreq_ready = true;
+            rn_txrsp_ready = true;
+            rn_txdat_ready = true;
+            sn_rxrsp_ready = true;
+            sn_rxdat_ready = true;
+
+            rn_rxrsp_valid = false;
+            rn_rxdat_valid = false;
+            rn_rxsnp_valid = false;
+            sn_txreq_valid = false;
+            sn_txdat_valid = false;
+
+            if (!outputs_clean_) {
+                rn_rxrsp_bits = chi::ChiRspFull{};
+                rn_rxdat_bits = chi::ChiDatFull{};
+                rn_rxsnp_bits = chi::ChiSnpFull{};
+                sn_txreq_bits = chi::ChiReqFull{};
+                sn_txdat_bits = chi::ChiDatFull{};
+                outputs_clean_ = true;
+            }
+
+            // Step 16-bit MaxPeriodFibonacciLFSR_2 unconditionally every cycle
+            uint16_t lv = cli_lfsr.q;
+            uint16_t fb = ((lv >> 10) ^ (lv >> 12) ^ (lv >> 13) ^ (lv >> 15)) & 1u;
+            cli_lfsr.d = static_cast<uint16_t>((lv << 1) | fb);
+
+            p_self_mwen = p_self_twen = p_self_rwen = false;
+            p_cli_mwen = p_cli_twen = false;
+            p_ds_sram_wen = false;
+
+            idle_skipped_comb_ = true;
+            return;
+        }
+        eval_dirty_ = true;
+        idle_skipped_comb_ = false;
+        outputs_clean_ = false;
+
         rn_txrsp_ready = true;
         rn_txdat_ready = true;
         sn_rxrsp_ready = true;
@@ -1829,6 +1924,12 @@ public:
     }
 
     void posedge() {
+        if (idle_skipped_comb_ && !eval_dirty_) {
+            cli_lfsr.posedge();
+            idle_skipped_comb_ = false;
+            return;
+        }
+
         // Apply directory & data SRAM writes
         if (p_self_mwen) {
             auto& row = selfMetaArr[p_self_mset % Sets];
@@ -1854,6 +1955,9 @@ public:
         if (p_ds_sram_wen) {
             dsBlocks[p_ds_sram_widx % dsBlocks.size()] = p_ds_sram_wdata;
         }
+        p_self_mwen = p_self_twen = p_self_rwen = false;
+        p_cli_mwen = p_cli_twen = false;
+        p_ds_sram_wen = false;
 
         id_pool.posedge();
         cli_lfsr.posedge();
@@ -1911,6 +2015,10 @@ public:
 
         txdatUp.posedge();
         txdatDown.posedge();
+
+        eval_dirty_ = false;
+        idle_skipped_comb_ = false;
+        active_q_ = computeActiveQ();
     }
 };
 

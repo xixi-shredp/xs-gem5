@@ -15,18 +15,71 @@ namespace kmhv3 {
  * Matches RTL Reg / RegInit.
  */
 template <typename T>
-class Reg {
+class RegInit {
 public:
     T q{};
     T d{};
     T init_val{};
 
-    Reg() = default;
-    explicit Reg(T init) : q(init), d(init), init_val(init) {}
+    RegInit() = default;
+    explicit RegInit(T init) : q(init), d(init), init_val(init) {}
 
     void reset() {
         q = init_val;
         d = init_val;
+    }
+
+    void write(const T& val) {
+        d = val;
+    }
+
+    [[nodiscard]] const T& read() const noexcept {
+        return q;
+    }
+
+    operator const T&() const noexcept {
+        return q;
+    }
+
+    RegInit& operator=(const T& val) {
+        d = val;
+        return *this;
+    }
+
+    void posedge() {
+        q = d;
+    }
+};
+
+template <typename T, bool Small = (sizeof(T) <= 8)>
+class Reg : public RegInit<T> {
+public:
+    using RegInit<T>::RegInit;
+
+    Reg() = default;
+    Reg(const Reg&) = default;
+    Reg(Reg&&) = default;
+    Reg& operator=(const Reg&) = default;
+    Reg& operator=(Reg&&) = default;
+
+    Reg& operator=(const T& val) {
+        this->d = val;
+        return *this;
+    }
+};
+
+template <typename T>
+class Reg<T, false> {
+public:
+    T q{};
+    T d{};
+
+    Reg() = default;
+    explicit Reg(T) = delete;
+
+    void reset() {
+        q = T{};
+        d = T{};
     }
 
     void write(const T& val) {
@@ -51,21 +104,24 @@ public:
     }
 };
 
+template <typename T>
+using ZeroReg = Reg<T, false>;
+
 /**
  * Enabled Register primitive.
  * Only commits 'd' to 'q' on posedge if 'en' was asserted.
  * Matches RTL RegEnable.
  */
 template <typename T>
-class RegEnable {
+class RegEnableInit {
 public:
     T q{};
     T d{};
     T init_val{};
     bool en = false;
 
-    RegEnable() = default;
-    explicit RegEnable(T init) : q(init), d(init), init_val(init), en(false) {}
+    RegEnableInit() = default;
+    explicit RegEnableInit(T init) : q(init), d(init), init_val(init), en(false) {}
 
     void reset() {
         q = init_val;
@@ -99,6 +155,58 @@ public:
         en = false;
     }
 };
+
+template <typename T, bool Small = (sizeof(T) <= 8)>
+class RegEnable : public RegEnableInit<T> {
+public:
+    using RegEnableInit<T>::RegEnableInit;
+};
+
+template <typename T>
+class RegEnable<T, false> {
+public:
+    T q{};
+    T d{};
+    bool en = false;
+
+    RegEnable() = default;
+    explicit RegEnable(T) = delete;
+
+    void reset() {
+        q = T{};
+        d = T{};
+        en = false;
+    }
+
+    void update(const T& val, bool enable) {
+        if (enable) {
+            d = val;
+        }
+        en = enable;
+    }
+
+    void write(const T& val) {
+        update(val, true);
+    }
+
+    [[nodiscard]] const T& read() const noexcept {
+        return q;
+    }
+
+    operator const T&() const noexcept {
+        return q;
+    }
+
+    void posedge() {
+        if (en) {
+            q = d;
+        }
+        en = false;
+    }
+};
+
+template <typename T>
+using ZeroRegEnable = RegEnable<T, false>;
 
 /**
  * ValidHold: Set-Reset valid latch.

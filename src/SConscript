@@ -702,17 +702,33 @@ elif env['CLANG']:
             '${PGO}',
             ])
     else:
+        envs['opt'].Append(CCFLAGS=['-gline-tables-only'], CPPDEFINES=['NDEBUG'])
         for target in ['opt', 'fast']:
-            envs[target].Append(CCFLAGS=['-O3'])
+            envs[target].Append(CCFLAGS=[
+                '-O3', '-march=native', '-fno-plt', '${LTO_CCFLAGS}'
+            ])
+            envs[target].Append(LINKFLAGS=[
+                '-O3', '-march=native', '-fno-plt', '${LTO_LINKFLAGS}'
+            ])
 
     for target in ['opt', 'fast']:
         if GetOption('pgo_prof'):
-            envs[target].Append(CCFLAGS=['-fprofile-generate',])
-            envs[target].Append(LINKFLAGS=['-fprofile-generate',])
-        elif GetOption('pgo_use') is not None:
-            envs[target].Append(CCFLAGS=['-fprofile-use={}'.format(GetOption('pgo_use')),
-                                '-fsplit-machine-functions'])
-            envs[target].Append(LINKFLAGS=['-fprofile-use={}'.format(GetOption('pgo_use')),])
+            envs[target].Append(CCFLAGS=['-fprofile-generate'])
+            envs[target].Append(LINKFLAGS=['-fprofile-generate'])
+        elif env['PGO_USE'] is not None:
+            envs[target].Append(CCFLAGS=[
+                f'-fprofile-use={env["PGO_USE"]}',
+                '-fsplit-machine-functions',
+            ])
+            envs[target].Append(LINKFLAGS=[
+                f'-fprofile-use={env["PGO_USE"]}',
+                '-fsplit-machine-functions',
+            ])
+            if GetOption('with_lto'):
+                # Avoid LLVM 21 ControlHeightReductionPass hang on CsrModule::evalComb()
+                envs[target].Append(LINKFLAGS=['-Wl,-plugin-opt=-disable-chr'])
+            else:
+                envs[target].Append(CCFLAGS=['-mllvm', '-disable-chr'])
 else:
     error('Unknown compiler, please fix compiler options')
 

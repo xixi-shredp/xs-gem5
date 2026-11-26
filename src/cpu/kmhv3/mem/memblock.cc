@@ -2,6 +2,341 @@
 
 namespace gem5::kmhv3 {
 
+namespace {
+
+inline bool samePmpResp(const PMPRespBundle& a, const PMPRespBundle& b) noexcept {
+    return a.ld == b.ld && a.st == b.st && a.instr == b.instr &&
+           a.mmio == b.mmio && a.atomic == b.atomic;
+}
+
+inline bool sameL1TlbResp(const L1TlbResp& a, const L1TlbResp& b) noexcept {
+    return a.valid == b.valid && a.paddr == b.paddr && a.gpaddr == b.gpaddr &&
+           a.fullva == b.fullva && a.pbmt == b.pbmt && a.miss == b.miss &&
+           a.fastMiss == b.fastMiss && a.ptwBack == b.ptwBack &&
+           a.isForVSnonLeafPTE == b.isForVSnonLeafPTE && a.vaNeedExt == b.vaNeedExt &&
+           a.isHyper == b.isHyper && a.pf_ld == b.pf_ld && a.pf_st == b.pf_st &&
+           a.pf_instr == b.pf_instr && a.gpf_ld == b.gpf_ld && a.gpf_st == b.gpf_st &&
+           a.gpf_instr == b.gpf_instr && a.af_ld == b.af_ld && a.af_st == b.af_st &&
+           a.af_instr == b.af_instr;
+}
+
+inline bool samePtwSectorResp(const PtwSectorRespBundle& a, const PtwSectorRespBundle& b) noexcept {
+    return a.s2xlate == b.s2xlate && a.getGpa == b.getGpa &&
+           a.s1_entry_tag == b.s1_entry_tag && a.s1_entry_asid == b.s1_entry_asid &&
+           a.s1_entry_vmid == b.s1_entry_vmid && a.s1_entry_n == b.s1_entry_n &&
+           a.s1_entry_pbmt == b.s1_entry_pbmt && a.s1_entry_perm_d == b.s1_entry_perm_d &&
+           a.s1_entry_perm_a == b.s1_entry_perm_a && a.s1_entry_perm_g == b.s1_entry_perm_g &&
+           a.s1_entry_perm_u == b.s1_entry_perm_u && a.s1_entry_perm_x == b.s1_entry_perm_x &&
+           a.s1_entry_perm_w == b.s1_entry_perm_w && a.s1_entry_perm_r == b.s1_entry_perm_r &&
+           a.s1_entry_level == b.s1_entry_level && a.s1_entry_v == b.s1_entry_v &&
+           a.s1_entry_ppn == b.s1_entry_ppn && a.s1_addr_low == b.s1_addr_low &&
+           a.s1_ppn_low == b.s1_ppn_low && a.s1_valididx == b.s1_valididx &&
+           a.s1_pteidx == b.s1_pteidx && a.s1_pf == b.s1_pf && a.s1_af == b.s1_af &&
+           a.s2_entry_tag == b.s2_entry_tag && a.s2_entry_vmid == b.s2_entry_vmid &&
+           a.s2_entry_n == b.s2_entry_n && a.s2_entry_pbmt == b.s2_entry_pbmt &&
+           a.s2_entry_ppn == b.s2_entry_ppn && a.s2_entry_perm_d == b.s2_entry_perm_d &&
+           a.s2_entry_perm_a == b.s2_entry_perm_a && a.s2_entry_perm_g == b.s2_entry_perm_g &&
+           a.s2_entry_perm_u == b.s2_entry_perm_u && a.s2_entry_perm_x == b.s2_entry_perm_x &&
+           a.s2_entry_perm_w == b.s2_entry_perm_w && a.s2_entry_perm_r == b.s2_entry_perm_r &&
+           a.s2_entry_level == b.s2_entry_level && a.s2_gpf == b.s2_gpf &&
+           a.s2_gaf == b.s2_gaf && a.memidx_is_ld == b.memidx_is_ld &&
+           a.memidx_is_st == b.memidx_is_st && a.memidx_idx == b.memidx_idx;
+}
+
+inline bool sameMmioStoreWb(const MmioStoreWbBundle& a, const MmioStoreWbBundle& b) noexcept {
+    // Compare all producer-driven fields; exclude ready (driven by StoreUnits).
+    return a.valid == b.valid && a.robIdx == b.robIdx && a.sqIdx == b.sqIdx &&
+           a.paddr == b.paddr && a.vaddr == b.vaddr && a.isMMIO == b.isMMIO &&
+           a.isNCIO == b.isNCIO && a.isRVC == b.isRVC && a.nderr == b.nderr &&
+           a.hwerr == b.hwerr;
+}
+
+inline bool sameLoadReplayIssue(const LoadReplayIssueReq& a, const LoadReplayIssueReq& b) noexcept {
+    // Compare all LSQ-driven fields; exclude ready (driven by LoadUnits).
+    return a.valid == b.valid && a.hiPrio == b.hiPrio && a.robIdx == b.robIdx &&
+           a.uopIdx == b.uopIdx && a.lqIdx == b.lqIdx && a.sqIdx == b.sqIdx &&
+           a.ftqPtr == b.ftqPtr && a.ftqOffset == b.ftqOffset && a.fuType == b.fuType &&
+           a.fuOpType == b.fuOpType && a.pdest == b.pdest && a.rfWen == b.rfWen &&
+           a.fpWen == b.fpWen && a.vecWen == b.vecWen && a.v0Wen == b.v0Wen &&
+           a.vlWen == b.vlWen && a.loadWaitBit == b.loadWaitBit &&
+           a.loadWaitStrict == b.loadWaitStrict && a.waitForRobIdx == b.waitForRobIdx &&
+           a.ssid == b.ssid && a.storeSetHit == b.storeSetHit && a.isRVC == b.isRVC &&
+           a.vaddr == b.vaddr && a.size == b.size && a.mask == b.mask &&
+           a.mshrId == b.mshrId && a.replayQueueIdx == b.replayQueueIdx &&
+           a.cause == b.cause && a.forwardDChannel == b.forwardDChannel &&
+           a.uncacheReplay == b.uncacheReplay && a.ncReplay == b.ncReplay &&
+           a.isvec == b.isvec && a.elemIdx == b.elemIdx && a.mbIndex == b.mbIndex &&
+           a.reg_offset == b.reg_offset && a.elemIdxInsideVd == b.elemIdxInsideVd &&
+           a.usSecondInv == b.usSecondInv && a.vecActive == b.vecActive &&
+           a.vpu_vstart == b.vpu_vstart && a.vpu_veew == b.vpu_veew;
+}
+
+inline bool sameSqForwardOut(const SqForwardQueryIO& a, const SqForwardQueryIO& b) noexcept {
+    return a.s2_valid == b.s2_valid && a.s2_forwardMask == b.s2_forwardMask &&
+           a.s2_forwardData == b.s2_forwardData &&
+           a.s2_addrInvalid_valid == b.s2_addrInvalid_valid &&
+           a.s2_addrInvalid_sqIdx == b.s2_addrInvalid_sqIdx &&
+           a.s2_dataInvalid_valid == b.s2_dataInvalid_valid &&
+           a.s2_dataInvalid_sqIdx == b.s2_dataInvalid_sqIdx &&
+           a.s2_forwardInvalid == b.s2_forwardInvalid &&
+           a.s2_matchInvalid == b.s2_matchInvalid;
+}
+
+inline bool sameUncacheBypassOut(const UncacheBypassQueryIO& a, const UncacheBypassQueryIO& b) noexcept {
+    return a.s1_valid == b.s1_valid && a.s1_paddr == b.s1_paddr &&
+           a.s2_valid == b.s2_valid && a.s2_data == b.s2_data &&
+           a.s2_nderr == b.s2_nderr;
+}
+
+inline bool sameUncacheFwdS2(const UncacheForwardRespS2& a, const UncacheForwardRespS2& b) noexcept {
+    return a.valid == b.valid && a.forwardData == b.forwardData &&
+           a.forwardMask == b.forwardMask && a.matchInvalid == b.matchInvalid;
+}
+
+inline bool sameSbufferFwdS2(const SbufferForwardRespS2& a, const SbufferForwardRespS2& b) noexcept {
+    return a.valid == b.valid && a.forwardData == b.forwardData &&
+           a.forwardMask == b.forwardMask && a.matchInvalid == b.matchInvalid;
+}
+
+inline bool sameUncacheWordResp(const UncacheWordResp& a, const UncacheWordResp& b) noexcept {
+    return a.data == b.data && a.id == b.id && a.nc == b.nc &&
+           a.is2lq == b.is2lq && a.denied == b.denied && a.corrupt == b.corrupt;
+}
+
+inline bool sameUncacheIdResp(const UncacheIdResp& a, const UncacheIdResp& b) noexcept {
+    return a.mid == b.mid && a.sid == b.sid && a.is2lq == b.is2lq && a.nc == b.nc;
+}
+
+inline bool sameMainPipeAmoResp(const MainPipeAmoResp& a, const MainPipeAmoResp& b) noexcept {
+    return a.data == b.data && a.data_hi == b.data_hi && a.id == b.id &&
+           a.miss == b.miss && a.error == b.error && a.replay == b.replay &&
+           a.isAMO == b.isAMO;
+}
+
+inline bool sameDcacheLoadResp(const DcacheLoadResp& a, const DcacheLoadResp& b) noexcept {
+    return a.data_lo == b.data_lo && a.data_hi == b.data_hi && a.miss == b.miss &&
+           a.mshr_id == b.mshr_id && a.meta_prefetch == b.meta_prefetch &&
+           a.handled == b.handled && a.error_delayed == b.error_delayed &&
+           a.replay == b.replay && a.bank_conflict == b.bank_conflict &&
+           a.rr_bank_conflict == b.rr_bank_conflict;
+}
+
+struct DcacheLoadOutSnapshot {
+    bool req_ready = false;
+    bool s1_disable_fast_wakeup = false;
+    bool s1_bank_conflict = false;
+    bool resp_valid = false;
+    DcacheLoadResp resp_bits{};
+    bool s2_hit = false;
+    bool s2_bank_conflict = false;
+    bool s2_mq_nack = false;
+};
+
+struct DcacheFwdDOutSnapshot {
+    bool s2_valid = false;
+    uint16_t s2_forwardMask = 0;
+    std::array<uint8_t, 16> s2_forwardData{};
+    bool s2_corrupt = false;
+    bool s2_denied = false;
+};
+
+struct DcacheFwdMshrOutSnapshot {
+    bool s2_valid = false;
+    uint16_t s2_forwardMask = 0;
+    std::array<uint8_t, 16> s2_forwardData{};
+};
+
+struct MemBlockBackwardSnapshot {
+    // LoadUnits / StoreUnits vector ready
+    std::array<bool, 2> vecldin_ready{};
+    std::array<bool, 2> vecstin_ready{};
+
+    // LSQ outputs
+    LqPtr120 lqDeqPtr{};
+    MultiFlagSqPtr sqDeqPtr{};
+    MultiFlagSqPtr issuePtrExt{};
+    std::array<bool, 2> unalign_ready{};
+    MmioStoreWbBundle mmioStout{};
+    std::array<LoadReplayIssueReq, 3> replay_out{};
+    std::array<SqForwardQueryIO, 3> sq_fwd{};
+    std::array<UncacheBypassQueryIO, 3> unc_bypass{};
+    std::array<bool, 3> ld_viol_rar_nack{};
+    std::array<bool, 3> ld_viol_raw_nack{};
+    std::array<bool, 3> ld_viol_ld_ld{};
+
+    // DTLB + PMP responses
+    std::array<L1TlbResp, 4> dtlb_ld_resp{};
+    std::array<L1TlbResp, 2> dtlb_st_resp{};
+    L1TlbResp dtlb_pf_resp2{};
+    std::array<PMPRespBundle, 7> pmp_resp{};
+
+    // PTWNewFilter (dtlb_filter)
+    std::array<TlbHintReq, 3> hint_req{};
+    bool filter_resp_valid = false;
+    PtwSectorRespBundle filter_resp_data{};
+    uint16_t filter_resp_vec = 0;
+    uint16_t filter_resp_gpa = 0;
+    std::array<bool, 9> filter_req_ready{};
+
+    // L2TLBWrapper (l2tlb)
+    std::array<bool, 2> l2tlb_req_ready{};
+    std::array<bool, 2> l2tlb_resp_valid{};
+    std::array<PtwSectorRespBundle, 2> l2tlb_resp_bits{};
+
+    // UncacheSubsystem
+    bool unc_flush_empty = false;
+    std::array<UncacheForwardRespS2, 3> unc_fwd_s2{};
+    bool unc_lsq_req_ready = false;
+    bool unc_lsq_resp_valid = false;
+    UncacheWordResp unc_lsq_resp_bits{};
+    bool unc_lsq_id_resp_valid = false;
+    UncacheIdResp unc_lsq_id_resp_bits{};
+
+    // SBuffer
+    bool sb_flush_empty = false;
+    std::array<SbufferForwardRespS2, 3> sb_fwd_s2{};
+    std::array<bool, 2> sb_in_req_ready{};
+    bool sb_empty = false;
+
+    // DCache
+    bool amo_resp_valid = false;
+    MainPipeAmoResp amo_resp_bits{};
+    bool amo_req_ready = false;
+    bool amo_block_lr = false;
+    std::array<DcacheLoadOutSnapshot, 3> dcache_load{};
+    std::array<std::array<DcacheFwdDOutSnapshot, 2>, 3> forward_D{};
+    std::array<DcacheFwdMshrOutSnapshot, 3> forward_mshr{};
+    std::array<DcacheFwdMshrOutSnapshot, 3> forward_mshrStData{};
+    bool pf_req_ready = false;
+    bool sms_agt_evict_valid = false;
+    uint64_t sms_agt_evict_vaddr = 0;
+    std::array<bool, 2> loadWakeup_valid{};
+    std::array<uint8_t, 2> loadWakeup_mshrId{};
+    bool release_valid = false;
+    uint64_t release_paddr = 0;
+    bool cmo_req_ready = false;
+    bool cmo_resp_valid = false;
+    bool cmo_resp_denied = false;
+    bool cmo_resp_corrupt = false;
+    bool store_req_ready = false;
+    bool store_main_pipe_hit_resp_valid = false;
+    uint8_t store_main_pipe_hit_resp_id = 0;
+    bool store_replay_resp_valid = false;
+    uint8_t store_replay_resp_id = 0;
+    bool mshr_store_empty = false;
+};
+
+inline bool sameBackwardEdges(const MemBlockBackwardSnapshot& a,
+                              const MemBlockBackwardSnapshot& b) noexcept {
+    if (a.vecldin_ready != b.vecldin_ready || a.vecstin_ready != b.vecstin_ready) return false;
+    if (a.lqDeqPtr != b.lqDeqPtr || a.sqDeqPtr != b.sqDeqPtr || a.issuePtrExt != b.issuePtrExt) return false;
+    if (a.unalign_ready != b.unalign_ready) return false;
+    if (!sameMmioStoreWb(a.mmioStout, b.mmioStout)) return false;
+    for (size_t w = 0; w < 3; ++w) {
+        if (!sameLoadReplayIssue(a.replay_out[w], b.replay_out[w])) return false;
+        if (!sameSqForwardOut(a.sq_fwd[w], b.sq_fwd[w])) return false;
+        if (!sameUncacheBypassOut(a.unc_bypass[w], b.unc_bypass[w])) return false;
+    }
+    if (a.ld_viol_rar_nack != b.ld_viol_rar_nack ||
+        a.ld_viol_raw_nack != b.ld_viol_raw_nack ||
+        a.ld_viol_ld_ld != b.ld_viol_ld_ld) return false;
+
+    for (size_t i = 0; i < 4; ++i) {
+        if (!sameL1TlbResp(a.dtlb_ld_resp[i], b.dtlb_ld_resp[i])) return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (!sameL1TlbResp(a.dtlb_st_resp[i], b.dtlb_st_resp[i])) return false;
+    }
+    if (!sameL1TlbResp(a.dtlb_pf_resp2, b.dtlb_pf_resp2)) return false;
+    for (size_t i = 0; i < 7; ++i) {
+        if (!samePmpResp(a.pmp_resp[i], b.pmp_resp[i])) return false;
+    }
+
+    for (size_t i = 0; i < 3; ++i) {
+        if (a.hint_req[i].id != b.hint_req[i].id || a.hint_req[i].full != b.hint_req[i].full) return false;
+    }
+    if (a.filter_resp_valid != b.filter_resp_valid ||
+        a.filter_resp_vec != b.filter_resp_vec ||
+        a.filter_resp_gpa != b.filter_resp_gpa ||
+        a.filter_req_ready != b.filter_req_ready ||
+        !samePtwSectorResp(a.filter_resp_data, b.filter_resp_data)) return false;
+
+    if (a.l2tlb_req_ready != b.l2tlb_req_ready ||
+        a.l2tlb_resp_valid != b.l2tlb_resp_valid ||
+        !samePtwSectorResp(a.l2tlb_resp_bits[0], b.l2tlb_resp_bits[0]) ||
+        !samePtwSectorResp(a.l2tlb_resp_bits[1], b.l2tlb_resp_bits[1])) return false;
+
+    if (a.unc_flush_empty != b.unc_flush_empty ||
+        a.unc_lsq_req_ready != b.unc_lsq_req_ready ||
+        a.unc_lsq_resp_valid != b.unc_lsq_resp_valid ||
+        a.unc_lsq_id_resp_valid != b.unc_lsq_id_resp_valid ||
+        !sameUncacheWordResp(a.unc_lsq_resp_bits, b.unc_lsq_resp_bits) ||
+        !sameUncacheIdResp(a.unc_lsq_id_resp_bits, b.unc_lsq_id_resp_bits)) return false;
+    for (size_t w = 0; w < 3; ++w) {
+        if (!sameUncacheFwdS2(a.unc_fwd_s2[w], b.unc_fwd_s2[w])) return false;
+        if (!sameSbufferFwdS2(a.sb_fwd_s2[w], b.sb_fwd_s2[w])) return false;
+    }
+
+    if (a.sb_flush_empty != b.sb_flush_empty ||
+        a.sb_in_req_ready != b.sb_in_req_ready ||
+        a.sb_empty != b.sb_empty) return false;
+
+    if (a.amo_resp_valid != b.amo_resp_valid ||
+        !sameMainPipeAmoResp(a.amo_resp_bits, b.amo_resp_bits) ||
+        a.amo_req_ready != b.amo_req_ready ||
+        a.amo_block_lr != b.amo_block_lr) return false;
+
+    for (size_t w = 0; w < 3; ++w) {
+        const auto& la = a.dcache_load[w];
+        const auto& lb = b.dcache_load[w];
+        if (la.req_ready != lb.req_ready ||
+            la.s1_disable_fast_wakeup != lb.s1_disable_fast_wakeup ||
+            la.s1_bank_conflict != lb.s1_bank_conflict ||
+            la.resp_valid != lb.resp_valid ||
+            !sameDcacheLoadResp(la.resp_bits, lb.resp_bits) ||
+            la.s2_hit != lb.s2_hit ||
+            la.s2_bank_conflict != lb.s2_bank_conflict ||
+            la.s2_mq_nack != lb.s2_mq_nack) return false;
+        for (size_t ch = 0; ch < 2; ++ch) {
+            const auto& da = a.forward_D[w][ch];
+            const auto& db = b.forward_D[w][ch];
+            if (da.s2_valid != db.s2_valid ||
+                da.s2_forwardMask != db.s2_forwardMask ||
+                da.s2_forwardData != db.s2_forwardData ||
+                da.s2_corrupt != db.s2_corrupt ||
+                da.s2_denied != db.s2_denied) return false;
+        }
+        if (a.forward_mshr[w].s2_valid != b.forward_mshr[w].s2_valid ||
+            a.forward_mshr[w].s2_forwardMask != b.forward_mshr[w].s2_forwardMask ||
+            a.forward_mshr[w].s2_forwardData != b.forward_mshr[w].s2_forwardData) return false;
+        if (a.forward_mshrStData[w].s2_valid != b.forward_mshrStData[w].s2_valid ||
+            a.forward_mshrStData[w].s2_forwardMask != b.forward_mshrStData[w].s2_forwardMask ||
+            a.forward_mshrStData[w].s2_forwardData != b.forward_mshrStData[w].s2_forwardData) return false;
+    }
+
+    if (a.pf_req_ready != b.pf_req_ready ||
+        a.sms_agt_evict_valid != b.sms_agt_evict_valid ||
+        a.sms_agt_evict_vaddr != b.sms_agt_evict_vaddr ||
+        a.loadWakeup_valid != b.loadWakeup_valid ||
+        a.loadWakeup_mshrId != b.loadWakeup_mshrId ||
+        a.release_valid != b.release_valid ||
+        a.release_paddr != b.release_paddr ||
+        a.cmo_req_ready != b.cmo_req_ready ||
+        a.cmo_resp_valid != b.cmo_resp_valid ||
+        a.cmo_resp_denied != b.cmo_resp_denied ||
+        a.cmo_resp_corrupt != b.cmo_resp_corrupt ||
+        a.store_req_ready != b.store_req_ready ||
+        a.store_main_pipe_hit_resp_valid != b.store_main_pipe_hit_resp_valid ||
+        a.store_main_pipe_hit_resp_id != b.store_main_pipe_hit_resp_id ||
+        a.store_replay_resp_valid != b.store_replay_resp_valid ||
+        a.store_replay_resp_id != b.store_replay_resp_id ||
+        a.mshr_store_empty != b.mshr_store_empty) return false;
+
+    return true;
+}
+
+} // namespace
+
 MemBlock::MemBlock()
     : load_units(std::make_unique<LoadUnits>()),
       store_units(std::make_unique<StoreUnits>()),
@@ -116,7 +451,113 @@ void MemBlock::evalComb() {
     std::array<MemExceptionInfoBundle, 2> vl_excp_info{};
     std::array<MemExceptionInfoBundle, 1> vs_excp_info0{}, vs_excp_info1{};
 
-    // Four-pass fixed-point combinational settle across internal module wires
+    auto captureBackwardEdges = [&]() -> MemBlockBackwardSnapshot {
+        MemBlockBackwardSnapshot s{};
+        for (int i = 0; i < 2; ++i) {
+            s.vecldin_ready[i] = load_units->io.vecldin[i].ready;
+            s.vecstin_ready[i] = store_units->io.vecstin[i].ready;
+            s.unalign_ready[i] = lsq->io.unalignQueueReq[i].ready;
+            s.dtlb_st_resp[i]  = dtlb->dtlb_st.resp_out[i];
+            s.l2tlb_req_ready[i]  = l2tlb->io_tlb_req_ready[i];
+            s.l2tlb_resp_valid[i] = l2tlb->io_tlb_resp_valid[i];
+            s.l2tlb_resp_bits[i]  = l2tlb->io_tlb_resp_bits[i];
+            s.sb_in_req_ready[i]  = sbuffer->in_req_ready[i];
+        }
+        s.lqDeqPtr    = lsq->io.lqDeqPtr;
+        s.sqDeqPtr    = lsq->io.sqDeqPtr;
+        s.issuePtrExt = lsq->io.issuePtrExt;
+        s.mmioStout   = lsq->io.mmioStout;
+        s.replay_out  = lsq->io.replay_out;
+        s.sq_fwd      = lsq->io.forward;
+        s.unc_bypass  = lsq->io.bypass;
+        for (int w = 0; w < 3; ++w) {
+            s.ld_viol_rar_nack[w] = lsq->io.ld_viol_query[w].s2_rar_nack;
+            s.ld_viol_raw_nack[w] = lsq->io.ld_viol_query[w].s2_raw_nack;
+            s.ld_viol_ld_ld[w]    = lsq->io.ld_viol_query[w].s2_ld_ld_viol;
+            s.hint_req[w]         = dtlb_filter->hint_out.req[w];
+            s.unc_fwd_s2[w]       = uncache->forward_s2_resp[w];
+            s.sb_fwd_s2[w]        = sbuffer->forward_s2_resp[w];
+            s.dcache_load[w]      = {
+                dcache->io.load[w].req_ready,
+                dcache->io.load[w].s1_disable_fast_wakeup,
+                dcache->io.load[w].s1_bank_conflict,
+                dcache->io.load[w].resp_valid,
+                dcache->io.load[w].resp_bits,
+                dcache->io.load[w].s2_hit,
+                dcache->io.load[w].s2_bank_conflict,
+                dcache->io.load[w].s2_mq_nack,
+            };
+            for (int ch = 0; ch < 2; ++ch) {
+                s.forward_D[w][ch] = {
+                    dcache->io.forward_D[w][ch].s2_valid,
+                    dcache->io.forward_D[w][ch].s2_forwardMask,
+                    dcache->io.forward_D[w][ch].s2_forwardData,
+                    dcache->io.forward_D[w][ch].s2_corrupt,
+                    dcache->io.forward_D[w][ch].s2_denied,
+                };
+            }
+            s.forward_mshr[w] = {
+                dcache->io.forward_mshr[w].s2_valid,
+                dcache->io.forward_mshr[w].s2_forwardMask,
+                dcache->io.forward_mshr[w].s2_forwardData,
+            };
+            s.forward_mshrStData[w] = {
+                dcache->io.forward_mshrStData[w].s2_valid,
+                dcache->io.forward_mshrStData[w].s2_forwardMask,
+                dcache->io.forward_mshrStData[w].s2_forwardData,
+            };
+        }
+        for (int i = 0; i < 4; ++i) {
+            s.dtlb_ld_resp[i] = dtlb->dtlb_ld.resp_out[i];
+        }
+        s.dtlb_pf_resp2 = dtlb->dtlb_pf.resp_out[2];
+        static constexpr std::array<size_t, 7> kPmpIdx{0, 1, 2, 3, 4, 5, 8};
+        for (size_t i = 0; i < 7; ++i) {
+            s.pmp_resp[i] = dtlb->pmp_checkers[kPmpIdx[i]].resp;
+        }
+        s.filter_resp_valid = dtlb_filter->tlb_resp_valid;
+        s.filter_resp_data  = dtlb_filter->tlb_resp_data;
+        s.filter_resp_vec   = dtlb_filter->tlb_resp_vec;
+        s.filter_resp_gpa   = dtlb_filter->tlb_resp_gpa;
+        s.filter_req_ready  = dtlb_filter->tlb_req_ready;
+
+        s.unc_flush_empty      = uncache->flush_empty;
+        s.unc_lsq_req_ready    = uncache->lsq_req_ready;
+        s.unc_lsq_resp_valid   = uncache->lsq_resp_valid;
+        s.unc_lsq_resp_bits    = uncache->lsq_resp_bits;
+        s.unc_lsq_id_resp_valid = uncache->lsq_id_resp_valid;
+        s.unc_lsq_id_resp_bits  = uncache->lsq_id_resp_bits;
+
+        s.sb_flush_empty = sbuffer->flush_empty;
+        s.sb_empty       = sbuffer->sb_empty;
+
+        s.amo_resp_valid = dcache->io.amo_resp_valid;
+        s.amo_resp_bits  = dcache->io.amo_resp_bits;
+        s.amo_req_ready  = dcache->io.amo_req_ready;
+        s.amo_block_lr   = dcache->io.amo_block_lr;
+
+        s.pf_req_ready        = dcache->io.pf_req_ready;
+        s.sms_agt_evict_valid = dcache->io.sms_agt_evict_valid;
+        s.sms_agt_evict_vaddr = dcache->io.sms_agt_evict_vaddr;
+        s.loadWakeup_valid    = dcache->io.loadWakeup_valid;
+        s.loadWakeup_mshrId   = dcache->io.loadWakeup_mshrId;
+        s.release_valid       = dcache->io.release_valid;
+        s.release_paddr       = dcache->io.release_paddr;
+        s.cmo_req_ready       = dcache->io.cmo_req_ready;
+        s.cmo_resp_valid      = dcache->io.cmo_resp_valid;
+        s.cmo_resp_denied     = dcache->io.cmo_resp_denied;
+        s.cmo_resp_corrupt    = dcache->io.cmo_resp_corrupt;
+        s.store_req_ready                 = dcache->io.store_req_ready;
+        s.store_main_pipe_hit_resp_valid  = dcache->io.store_main_pipe_hit_resp_valid;
+        s.store_main_pipe_hit_resp_id     = dcache->io.store_main_pipe_hit_resp_id;
+        s.store_replay_resp_valid         = dcache->io.store_replay_resp_valid;
+        s.store_replay_resp_id            = dcache->io.store_replay_resp_id;
+        s.mshr_store_empty                = dcache->io.mshr_store_empty;
+        return s;
+    };
+
+    // Dynamic fixed-point combinational settle across internal module wires (1..4 passes)
+    MemBlockBackwardSnapshot prev_bw = captureBackwardEdges();
     for (int pass = 0; pass < 4; ++pass) {
         const uint8_t amo_state = amo_state_reg_.read(); // 0=normal, 1=sta0, 2=sta1
 
@@ -683,6 +1124,14 @@ void MemBlock::evalComb() {
             dcache->io.tl_out[ch].d_bits  = io.dcache_tl[ch].d_bits;
         }
         dcache->evalComb();
+
+        if (pass < 3) {
+            MemBlockBackwardSnapshot cur_bw = captureBackwardEdges();
+            if (sameBackwardEdges(prev_bw, cur_bw)) {
+                break;
+            }
+            prev_bw = cur_bw;
+        }
     }
 
     // ========================================================================

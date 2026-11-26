@@ -47,6 +47,10 @@ void FpRegion::reset(bool rst) {
 
     if (rst) {
         fp_ready = false;
+        active_q_ = true;
+        eval_dirty_ = false;
+        idle_skipped_comb_ = false;
+        outputs_clean_ = false;
         io_fpIQ0DpReady = true;
         flushCopyValid_reg.reset();
         flushCopyBits_reg.reset();
@@ -64,7 +68,81 @@ void FpRegion::reset(bool rst) {
     }
 }
 
+bool FpRegion::computeActiveQ() const noexcept {
+    if (in_reset) return true;
+    for (size_t i = 0; i < 4; ++i) {
+        if (!iqs_fp[i].isIdleForGate()) return true;
+    }
+    if (flushCopyValid_reg.read()) return true;
+    for (size_t i = 0; i < 4; ++i) {
+        if (fpOg1_regs[i].read().valid) return true;
+        if (pipeToFEX[i].valid()) return true;
+        if (faluFus[i].isActive()) return true;
+        if (fmacFus[i].isActive()) return true;
+    }
+    if (lastFdivFire_regs[0].read() || lastFdivFire_regs[1].read()) return true;
+    if (fcvtFu.isActive() || fcmpFu.isActive() || f2vFu.isActive()) return true;
+    if (fdivFus[0].isActive() || fdivFus[1].isActive()) return true;
+    if (f2iCrossValid_reg.read() || f2iWakeup_reg.read().valid) return true;
+    if (fpBypassData_regs[0].read() != 0ULL) return true;
+    return false;
+}
+
+bool FpRegion::hasActiveInputs() const noexcept {
+    if (io_toIssueBlock_flush.valid || io_flush.valid || io_toExuBlock_flush.valid) return true;
+    if (io_useDispatchPorts) {
+        for (size_t ch = 0; ch < 8; ++ch) {
+            if (io_fromDispatch_valid[ch]) return true;
+        }
+    } else {
+        for (size_t i = 0; i < 4; ++i) {
+            if (iqs_fp[i].io_enq[0].valid || iqs_fp[i].io_enq[1].valid) return true;
+        }
+    }
+    if (io_fromI2FWb.valid || io_fromI2FWakeup.valid) return true;
+    for (size_t m = 0; m < 3; ++m) {
+        if (io_fromLduFpWb[m].valid) return true;
+    }
+    if (io_fromVfFpWb[0].valid || io_fromVfFpWb[1].valid) return true;
+    return false;
+}
+
 void FpRegion::evalComb() {
+    if (!in_reset && !active_q_ && !eval_dirty_ && !hasActiveInputs()) {
+        io_stdFpRdata[0] = fpRegFile.evalReadPortOnly(12, io_stdFpRaddr[0]);
+        io_stdFpRdata[1] = fpRegFile.evalReadPortOnly(13, io_stdFpRaddr[1]);
+        if (!outputs_clean_) {
+            io_fpIQOut.fill({});
+            io_fpExuBypassOut.fill({});
+            io_toIntF2IWb = {};
+            io_toVecF2VWb = {};
+            io_toIntF2IWakeup = {};
+            io_toFpPreg.fill({});
+            io_wbToCtrlFull.fill({});
+            io_wakeUpToDispatch.fill({});
+            io_IQValidNumVec.fill(0);
+            for (size_t i = 0; i < 4; ++i) {
+                iqs_fp[i].io_enq[0].ready = true;
+                iqs_fp[i].io_enq[1].ready = true;
+                iqs_fp[i].io_deqIssue[0].valid = false;
+                iqs_fp[i].io_wakeupToIQ[0] = {};
+                iqs_fp[i].io_validCntDeqVec[0] = 0;
+                iqs_fp[i].io_intWbBusyOut[0] = 0;
+                iqs_fp[i].io_fpWbBusyOut[0] = 0;
+            }
+            outputs_clean_ = true;
+        }
+        if (io_useDispatchPorts) {
+            io_fromDispatch_ready.fill(true);
+        }
+        fp_ready = true;
+        idle_skipped_comb_ = true;
+        return;
+    }
+    eval_dirty_ = true;
+    idle_skipped_comb_ = false;
+    outputs_clean_ = false;
+
     if (in_reset) {
         fp_ready = false;
     }
@@ -490,6 +568,12 @@ void FpRegion::evalComb() {
 }
 
 void FpRegion::posedge() {
+    if (!in_reset && idle_skipped_comb_ && !eval_dirty_) {
+        fpRegFile.posedgeReadPortOnly(12);
+        fpRegFile.posedgeReadPortOnly(13);
+        idle_skipped_comb_ = false;
+        return;
+    }
     for (auto& iq : iqs_fp) iq.posedge();
     fpRegFile.posedge(in_reset);
     for (auto& f : faluFus) f.posedge();
@@ -521,10 +605,21 @@ void FpRegion::posedge() {
         f2iCrossBits_reg.posedge();
         f2iWakeup_reg.posedge();
     }
+    if (in_reset) {
+        active_q_ = true;
+        outputs_clean_ = false;
+    } else {
+        active_q_ = computeActiveQ();
+    }
+    eval_dirty_ = false;
+    idle_skipped_comb_ = false;
 }
 
 bool FpRegion::enqueueUop(const DynInstUop& uop, size_t iqIdx) {
     if (in_reset) return false;
+    eval_dirty_ = true;
+    idle_skipped_comb_ = false;
+    outputs_clean_ = false;
     auto& iq = iqs_fp[iqIdx & 3u];
     iq.io_enq[0].valid = true;
     iq.io_enq[0].bits.hasDispatchUop = false;

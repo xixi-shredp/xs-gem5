@@ -86,6 +86,13 @@ public:
         outBits  = tailD;
     }
 
+    [[nodiscard]] bool isActive() const noexcept {
+        for (size_t i = 0; i < Latency; ++i) {
+            if (validRegs[i].read()) return true;
+        }
+        return false;
+    }
+
     void posedge(bool rst) {
         if (rst) {
             reset();
@@ -649,7 +656,7 @@ private:
     RegEnable<uint64_t> remSpecial_reg{0};
 
     // Radix-16 (4 bits/cycle) iterative division registers
-    RegEnable<unsigned __int128> remIter_reg{0};
+    RegEnable<unsigned __int128> remIter_reg{};
     RegEnable<uint64_t> quotIter_reg{0};
     RegEnable<int> bitPos_reg{0};
 
@@ -1417,6 +1424,8 @@ public:
 
     FaluFu() { io_out.ready = true; reset(true); }
 
+    [[nodiscard]] bool isActive() const noexcept { return in_reset || pipe.isActive(); }
+
     void reset(bool rst) override {
         in_reset = rst;
         if (rst) pipe.reset();
@@ -1499,6 +1508,8 @@ public:
 
     FmacFu() { io_out.ready = true; reset(true); }
 
+    [[nodiscard]] bool isActive() const noexcept { return in_reset || pipe.isActive(); }
+
     void reset(bool rst) override {
         in_reset = rst;
         if (rst) pipe.reset();
@@ -1558,6 +1569,8 @@ public:
     uint8_t io_csrFrm = 0;
 
     FcvtFu() { io_out.ready = true; reset(true); }
+
+    [[nodiscard]] bool isActive() const noexcept { return in_reset || pipe.isActive(); }
 
     void reset(bool rst) override {
         in_reset = rst;
@@ -1638,6 +1651,8 @@ public:
     uint8_t io_fpuFmt = 0; // 1=H, 2=S, 3=D, 0=legacy fallback
 
     FcmpFu() { io_out.ready = true; reset(true); }
+
+    [[nodiscard]] bool isActive() const noexcept { return in_reset || pipe.isActive(); }
 
     void reset(bool rst) override {
         in_reset = rst;
@@ -1999,6 +2014,13 @@ public:
             sqrt_fflags_q.reset();
         }
         evalComb();
+    }
+
+    [[nodiscard]] bool isActive() const noexcept {
+        return in_reset ||
+               div_fsm_q.read() != 0x01u || sqrt_fsm_q.read() != 0x01u ||
+               div_outValidBlock.read() != 0u || sqrt_outValidBlock.read() != 0u ||
+               !div_wakeupSuccessReg.read() || !sqrt_wakeupSuccessReg.read();
     }
 
     void setWakeupSuccess(bool ok) noexcept {
@@ -2387,6 +2409,8 @@ public:
 
     IntFPToVecFu() { io_out.ready = true; reset(true); }
 
+    [[nodiscard]] bool isActive() const noexcept { return in_reset || pipe.isActive(); }
+
     void reset(bool rst) override {
         in_reset = rst;
         if (rst) pipe.reset();
@@ -2479,6 +2503,8 @@ public:
     Decoupled<ExuOutputBundle> io_out{};
 
     VIAluFu() { io_out.ready = true; reset(true); }
+
+    [[nodiscard]] bool isActive() const noexcept { return in_reset || pipe.isActive(); }
 
     void reset(bool rst) override {
         in_reset = rst;

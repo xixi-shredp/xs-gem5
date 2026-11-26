@@ -279,6 +279,76 @@ void test_reg_primitives() {
     re.posedge();
     TEST_ASSERT(re.read() == 200, "en auto-clears on posedge");
 
+    // Size-gated Reg<T> / RegInit<T> / ZeroReg<T> compression & reset parity
+    struct BigNonZeroDefault {
+        uint32_t a = 0xCAFEBABEu;
+        uint64_t b = 0x123456789ABCDEF0ULL;
+        bool c = true;
+    };
+    static_assert(sizeof(Reg<BigNonZeroDefault>) == 2 * sizeof(BigNonZeroDefault),
+                  "Large Reg<T> must drop init_val");
+    static_assert(sizeof(RegInit<BigNonZeroDefault>) == 3 * sizeof(BigNonZeroDefault),
+                  "RegInit<T> must retain init_val");
+    static_assert(sizeof(ZeroReg<uint64_t>) == 2 * sizeof(uint64_t),
+                  "ZeroReg<uint64_t> must drop init_val");
+    static_assert(sizeof(ZeroReg<bool>) == 2 * sizeof(bool),
+                  "ZeroReg<bool> must drop init_val");
+    static_assert(sizeof(RegEnable<BigNonZeroDefault>) < 3 * sizeof(BigNonZeroDefault),
+                  "Large RegEnable<T> must drop init_val");
+
+    Reg<BigNonZeroDefault> br;
+    TEST_ASSERT(br.read().a == 0xCAFEBABEu && br.read().b == 0x123456789ABCDEF0ULL && br.read().c,
+                "Large Reg preserves non-zero default member initializers");
+    br.write(BigNonZeroDefault{1u, 2ULL, false});
+    br.posedge();
+    TEST_ASSERT(br.read().a == 1u && br.read().b == 2ULL && !br.read().c,
+                "Large Reg latches written value");
+    br.reset();
+    TEST_ASSERT(br.read().a == 0xCAFEBABEu && br.read().b == 0x123456789ABCDEF0ULL && br.read().c,
+                "Large Reg reset restores default member initializers");
+
+    RegEnable<BigNonZeroDefault> bre;
+    bre.update(BigNonZeroDefault{9u, 10ULL, false}, false);
+    bre.posedge();
+    TEST_ASSERT(bre.read().a == 0xCAFEBABEu, "Large RegEnable without en does not update");
+    bre.update(BigNonZeroDefault{9u, 10ULL, false}, true);
+    bre.posedge();
+    TEST_ASSERT(bre.read().a == 9u && bre.read().b == 10ULL && !bre.read().c,
+                "Large RegEnable with en updates");
+    bre.reset();
+    TEST_ASSERT(bre.read().a == 0xCAFEBABEu && bre.read().b == 0x123456789ABCDEF0ULL && bre.read().c && !bre.en,
+                "Large RegEnable reset restores defaults and clears en");
+
+    RegInit<BigNonZeroDefault> bri(BigNonZeroDefault{99u, 88ULL, false});
+    bri.write(BigNonZeroDefault{1u, 2ULL, true});
+    bri.posedge();
+    TEST_ASSERT(bri.read().a == 1u, "RegInit latches written value");
+    bri.reset();
+    TEST_ASSERT(bri.read().a == 99u && bri.read().b == 88ULL && !bri.read().c,
+                "RegInit reset restores custom init_val");
+
+    RegEnableInit<BigNonZeroDefault> brei(BigNonZeroDefault{55u, 66ULL, false});
+    brei.update(BigNonZeroDefault{1u, 2ULL, true}, true);
+    brei.posedge();
+    TEST_ASSERT(brei.read().a == 1u, "RegEnableInit latches written value");
+    brei.reset();
+    TEST_ASSERT(brei.read().a == 55u && brei.read().b == 66ULL && !brei.read().c && !brei.en,
+                "RegEnableInit reset restores custom init_val and clears en");
+
+    ZeroReg<uint64_t> zr;
+    zr.write(42ULL);
+    zr.posedge();
+    TEST_ASSERT(zr.read() == 42ULL, "ZeroReg latches value");
+    zr.reset();
+    TEST_ASSERT(zr.read() == 0ULL, "ZeroReg reset clears to zero");
+
+    ZeroRegEnable<uint64_t> zre;
+    zre.update(77ULL, true);
+    zre.posedge();
+    TEST_ASSERT(zre.read() == 77ULL, "ZeroRegEnable latches value");
+    zre.reset();
+    TEST_ASSERT(zre.read() == 0ULL && !zre.en, "ZeroRegEnable reset clears to zero");
+
     // ValidHold
     ValidHold vh(false);
     TEST_ASSERT(!vh.valid(), "ValidHold init false");

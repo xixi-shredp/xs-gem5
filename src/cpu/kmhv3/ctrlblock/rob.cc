@@ -777,6 +777,8 @@ void ROB::reset(bool rst) {
         snapshots_gen.reset();
 
         robEntries_reg.reset();
+        robEntries_dirty_mask_.fill(false);
+        robEntries_dirty_count_ = 0;
 
         std::array<RobPtr, RenameWidth> init_enq{};
         for (size_t i = 0; i < RenameWidth; ++i) init_enq[i] = RobPtr(false, static_cast<uint32_t>(i));
@@ -1416,13 +1418,62 @@ void ROB::evalComb() {
     static constexpr std::array<size_t, 2> vxsatPortIdxs = {20, 21};
     static constexpr std::array<size_t, 3> branchPortIdxs = {1, 3, 5};
 
-    auto next_entries = robEntries;
     const bool redValReg = redirectValid_d1_reg.read();
     const uint16_t redBeg = redirectBegin_reg.read();
     const uint16_t redEnd = redirectEnd_reg.read();
     const bool redAll = redirectAll_reg.read();
 
-    for (size_t i = 0; i < RobSize; ++i) {
+    for (uint16_t k = 0; k < robEntries_dirty_count_; ++k) {
+        uint16_t idx = robEntries_dirty_list_[k];
+        robEntries_reg.d[idx] = robEntries_reg.q[idx];
+        robEntries_dirty_mask_[idx] = false;
+    }
+    robEntries_dirty_count_ = 0;
+
+    auto markDirty = [&](uint32_t idx) noexcept {
+        if (idx < RobSize && !robEntries_dirty_mask_[idx]) {
+            robEntries_dirty_mask_[idx] = true;
+            robEntries_dirty_list_[robEntries_dirty_count_++] = static_cast<uint16_t>(idx);
+        }
+    };
+    for (size_t k = 0; k < RenameWidth; ++k) {
+        if (canEnqueue[k] && !io_redirect.valid) markDirty(allocatePtrVec[k].value);
+        if (io_enq_canAccept && io_enq_req[k].valid) markDirty(io_enq_req[k].bits.robIdx.value);
+    }
+    if (io_commits.isCommit) {
+        for (size_t c = 0; c < CommitWidth; ++c) {
+            if (io_commits.commitValid[c]) markDirty(deqPtrVec[c].value);
+        }
+    }
+    if (redValReg) {
+        if (redAll) {
+            for (uint32_t i = 0; i < RobSize; ++i) {
+                if (robEntries[i].valid) markDirty(i);
+            }
+        } else if (redEnd > redBeg) {
+            for (uint32_t i = static_cast<uint32_t>(redBeg) + 1u; i < redEnd && i < RobSize; ++i) {
+                if (robEntries[i].valid) markDirty(i);
+            }
+        } else {
+            for (uint32_t i = static_cast<uint32_t>(redBeg) + 1u; i < RobSize; ++i) {
+                if (robEntries[i].valid) markDirty(i);
+            }
+            for (uint32_t i = 0; i < redEnd && i < RobSize; ++i) {
+                if (robEntries[i].valid) markDirty(i);
+            }
+        }
+    }
+    for (size_t p = 0; p < NumExuWbPorts; ++p) {
+        if (io_exuWriteback[p].valid) markDirty(io_exuWriteback[p].robIdx.value);
+    }
+    for (size_t e = 0; e < NumWbExcpPorts; ++e) {
+        size_t p = excpWbPortIdxs[e];
+        if (io_writeback[p].valid && io_writebackNeedFlush[e]) markDirty(io_writeback[p].robIdx.value);
+    }
+
+    HwRobEntry* next_entries = robEntries_reg.d.data();
+    for (uint16_t dirtyIdx = 0; dirtyIdx < robEntries_dirty_count_; ++dirtyIdx) {
+        const size_t i = robEntries_dirty_list_[dirtyIdx];
         bool enqHitFirst = false;
         size_t firstSlot = 0;
         bool uopCanEnqAny = false;
@@ -1553,7 +1604,6 @@ void ROB::evalComb() {
             next_entries[i].traceBlockInPipe.itype = RtlItype::TAKEN;
         }
     }
-    robEntries_reg.write(next_entries);
 
     // Update 16-entry bank read bypass (ThisLine + NextLine) -> robDeqGroup
     uint32_t highDeqThis = deqPtr.value >> 3;
@@ -1857,7 +1907,12 @@ void ROB::posedge() {
     exceptionGen.posedge();
     snapshots_gen.posedge();
 
-    robEntries_reg.posedge();
+    for (uint16_t k = 0; k < robEntries_dirty_count_; ++k) {
+        uint16_t idx = robEntries_dirty_list_[k];
+        robEntries_reg.q[idx] = robEntries_reg.d[idx];
+        robEntries_dirty_mask_[idx] = false;
+    }
+    robEntries_dirty_count_ = 0;
     enqPtrVec_reg.posedge();
     deqPtrVec_reg.posedge();
     walkPtrVec_reg.posedge();
@@ -1934,7 +1989,9 @@ void ROB::posedge() {
         io_redirect.valid = false;
     }
 
-    evalComb();
+    if (legacy_mode) {
+        evalComb();
+    }
 }
 
 // =========================================================================

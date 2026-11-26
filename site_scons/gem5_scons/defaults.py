@@ -39,6 +39,9 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import os
+import shutil
+
+from SCons.Script import ARGUMENTS
 
 from gem5_python_paths import extra_python_paths
 
@@ -65,11 +68,14 @@ def EnvDefaults(env):
                 any([key.startswith(prefix) for prefix in use_prefixes]):
             env['ENV'][key] = val
 
-    # These variables from the environment override/become SCons variables,
-    # with a default if they weren't in the host environment.
+    default_cc = 'clang-21' if shutil.which('clang-21') else env['CC']
+    default_cxx = 'clang++-21' if shutil.which('clang++-21') else env['CXX']
+
+    # These variables from ARGUMENTS/environment override/become SCons
+    # variables, with a default if they weren't set.
     var_overrides = {
-        'CC': env['CC'],
-        'CXX': env['CXX'],
+        'CC': default_cc,
+        'CXX': default_cxx,
         'PROTOC': 'protoc',
         'PYTHON_CONFIG': [ 'python3-config', 'python-config' ],
         'CCFLAGS_EXTRA': '',
@@ -78,7 +84,22 @@ def EnvDefaults(env):
         'LINKFLAGS_EXTRA': '',
     }
     for key,default in var_overrides.items():
-        env[key] = env['ENV'].get(key, default)
+        env[key] = ARGUMENTS.get(key, env['ENV'].get(key, default))
+
+    is_clang_cxx = 'clang' in os.path.basename(str(env['CXX']))
+    default_ar = (
+        'llvm-ar-21' if (is_clang_cxx and shutil.which('llvm-ar-21'))
+        else ('llvm-ar' if (is_clang_cxx and shutil.which('llvm-ar'))
+              else env['AR'])
+    )
+    default_ranlib = (
+        'llvm-ranlib-21' if (is_clang_cxx and shutil.which('llvm-ranlib-21'))
+        else ('llvm-ranlib' if (is_clang_cxx and shutil.which('llvm-ranlib'))
+              else env['RANLIB'])
+    )
+    env['AR'] = ARGUMENTS.get('AR', env['ENV'].get('AR', default_ar))
+    env['RANLIB'] = ARGUMENTS.get(
+        'RANLIB', env['ENV'].get('RANLIB', default_ranlib))
 
     # Tell scons to avoid implicit command dependencies to avoid issues
     # with the param wrappes being compiled twice (see

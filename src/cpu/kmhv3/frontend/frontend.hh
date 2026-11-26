@@ -70,13 +70,19 @@ private:
     bool errReg2_valid_q = false, errReg2_valid_d = false;
     uint64_t errReg2_bits_q = 0, errReg2_bits_d = 0;
 
+    bool fast_core_mode = false;
+
 public:
     explicit Frontend(uint64_t reset_vec = 0x10000000ULL);
     ~Frontend();
 
     void reset(bool rst);
     void evalComb();
+    void exposeMooreOutputs();
     void posedge();
+
+    void setFastCoreMode(bool v) noexcept { fast_core_mode = v; }
+    [[nodiscard]] bool isFastCoreMode() const noexcept { return fast_core_mode; }
 
     void redirect(uint64_t target);
 

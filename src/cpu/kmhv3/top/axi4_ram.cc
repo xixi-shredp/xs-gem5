@@ -10,8 +10,10 @@
 #include <unistd.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 
 namespace gem5 {
 namespace kmhv3 {
@@ -43,9 +45,13 @@ AXI4RAM::AXI4RAM(AXI4RAM&& other) noexcept
       capacity(other.capacity),
       loaded_extent(other.loaded_extent),
       memory_ptr(other.memory_ptr),
-      owns_memory(other.owns_memory) {
+      owns_memory(other.owns_memory),
+      non_zero_segments_(std::move(other.non_zero_segments_)),
+      segments_tracked_(other.segments_tracked_) {
+    other.loaded_extent = 0;
     other.memory_ptr = nullptr;
     other.owns_memory = false;
+    other.segments_tracked_ = false;
 }
 
 AXI4RAM& AXI4RAM::operator=(AXI4RAM&& other) noexcept {
@@ -58,10 +64,67 @@ AXI4RAM& AXI4RAM::operator=(AXI4RAM&& other) noexcept {
         loaded_extent = other.loaded_extent;
         memory_ptr = other.memory_ptr;
         owns_memory = other.owns_memory;
+        non_zero_segments_ = std::move(other.non_zero_segments_);
+        segments_tracked_ = other.segments_tracked_;
+        other.loaded_extent = 0;
         other.memory_ptr = nullptr;
         other.owns_memory = false;
+        other.segments_tracked_ = false;
     }
     return *this;
+}
+
+void AXI4RAM::recordNonZeroSegment(uint64_t off, size_t len) {
+    if (len == 0) return;
+    const uint64_t end = off + static_cast<uint64_t>(len);
+
+    if (non_zero_segments_.empty()) {
+        non_zero_segments_.push_back(MemSegment{off, len});
+        return;
+    }
+    auto& back = non_zero_segments_.back();
+    const uint64_t back_end = back.offset + static_cast<uint64_t>(back.size);
+    if (off >= back.offset) {
+        if (off <= back_end) {
+            if (end > back_end) {
+                back.size = static_cast<size_t>(end - back.offset);
+            }
+            return;
+        }
+        non_zero_segments_.push_back(MemSegment{off, len});
+        return;
+    }
+
+    auto it = std::lower_bound(
+        non_zero_segments_.begin(), non_zero_segments_.end(), off,
+        [](const MemSegment& seg, uint64_t val) { return seg.offset < val; });
+
+    uint64_t merged_off = off;
+    uint64_t merged_end = end;
+    auto merge_begin = it;
+    if (it != non_zero_segments_.begin()) {
+        auto prev = std::prev(it);
+        const uint64_t prev_end = prev->offset + static_cast<uint64_t>(prev->size);
+        if (prev_end >= merged_off) {
+            merged_off = prev->offset;
+            if (prev_end > merged_end) merged_end = prev_end;
+            merge_begin = prev;
+        }
+    }
+    auto merge_end = it;
+    while (merge_end != non_zero_segments_.end() && merge_end->offset <= merged_end) {
+        const uint64_t seg_end = merge_end->offset + static_cast<uint64_t>(merge_end->size);
+        if (seg_end > merged_end) merged_end = seg_end;
+        ++merge_end;
+    }
+
+    const MemSegment merged{merged_off, static_cast<size_t>(merged_end - merged_off)};
+    if (merge_begin == merge_end) {
+        non_zero_segments_.insert(merge_begin, merged);
+    } else {
+        *merge_begin = merged;
+        non_zero_segments_.erase(std::next(merge_begin), merge_end);
+    }
 }
 
 void AXI4RAM::reset() {
@@ -121,6 +184,10 @@ bool AXI4RAM::write(uint64_t addr, const void* src, size_t len) {
     uint64_t offset = addr - base_addr;
     if (offset + len > capacity) return false;
     std::memcpy(memory_ptr + offset, src, len);
+    if (segments_tracked_ && len > 0) {
+        recordNonZeroSegment(offset, len);
+        loaded_extent = std::max(loaded_extent, static_cast<size_t>(offset + len));
+    }
     return true;
 }
 
@@ -134,21 +201,45 @@ bool AXI4RAM::loadRawBinary(const std::string& filepath, uint64_t offset) {
         return false;
     }
     bool ok = file.read(reinterpret_cast<char*>(memory_ptr + offset), size).good();
-    if (ok && offset + static_cast<size_t>(size) > loaded_extent) loaded_extent = offset + static_cast<size_t>(size);
+    if (ok) {
+        if (offset + static_cast<size_t>(size) > loaded_extent) {
+            loaded_extent = offset + static_cast<size_t>(size);
+        }
+        non_zero_segments_.clear();
+        segments_tracked_ = false;
+    }
     return ok;
 }
 
 bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
     if (!memory_ptr) return false;
 
+    const bool can_track = (offset == 0) || segments_tracked_ || (loaded_extent == 0);
+    if (offset == 0) {
+        non_zero_segments_.clear();
+        segments_tracked_ = false;
+    }
+
     int fd = open(filepath.c_str(), O_RDONLY);
     if (fd < 0) {
+        if (can_track) {
+            non_zero_segments_.clear();
+            segments_tracked_ = false;
+        }
         return false;
     }
+
+    auto fail_reset_tracking = [&]() {
+        if (can_track) {
+            non_zero_segments_.clear();
+            segments_tracked_ = false;
+        }
+    };
 
     off_t file_size = lseek(fd, 0, SEEK_END);
     if (file_size <= 0) {
         close(fd);
+        fail_reset_tracking();
         return false;
     }
     lseek(fd, 0, SEEK_SET);
@@ -157,6 +248,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
     auto in_buf = static_cast<uint8_t*>(std::malloc(in_buf_size));
     if (!in_buf) {
         close(fd);
+        fail_reset_tracking();
         return false;
     }
 
@@ -165,6 +257,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
     if (!out_buf) {
         std::free(in_buf);
         close(fd);
+        fail_reset_tracking();
         return false;
     }
 
@@ -173,6 +266,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
         std::free(in_buf);
         std::free(out_buf);
         close(fd);
+        fail_reset_tracking();
         return false;
     }
 
@@ -182,6 +276,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
         std::free(in_buf);
         std::free(out_buf);
         close(fd);
+        fail_reset_tracking();
         return false;
     }
 
@@ -200,6 +295,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
             std::free(in_buf);
             std::free(out_buf);
             close(fd);
+            fail_reset_tracking();
             return false;
         }
         if (bytes_read == 0) break;
@@ -216,6 +312,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
                 std::free(in_buf);
                 std::free(out_buf);
                 close(fd);
+                fail_reset_tracking();
                 return false;
             }
 
@@ -224,6 +321,7 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
                 std::free(in_buf);
                 std::free(out_buf);
                 close(fd);
+                fail_reset_tracking();
                 return false;
             }
 
@@ -243,6 +341,9 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
                 if (offset + total_written + output.pos > loaded_extent) {
                     loaded_extent = static_cast<size_t>(offset + total_written + output.pos);
                 }
+                if (can_track) {
+                    recordNonZeroSegment(offset + total_written, output.pos);
+                }
             }
             total_written += output.pos;
         }
@@ -251,6 +352,9 @@ bool AXI4RAM::loadZstdMemory(const std::string& filepath, uint64_t offset) {
     std::free(in_buf);
     std::free(out_buf);
     close(fd);
+    if (can_track) {
+        segments_tracked_ = true;
+    }
     return true;
 }
 

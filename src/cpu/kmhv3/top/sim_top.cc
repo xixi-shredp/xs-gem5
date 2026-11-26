@@ -151,6 +151,191 @@ inline bool isCounterOrCustomSkipCsr(uint32_t raw_inst) noexcept {
     return false;
 }
 
+inline bool sameMemSfence(const MemSfenceBundle& a, const MemSfenceBundle& b) noexcept {
+    return a.valid == b.valid && a.rs1 == b.rs1 && a.rs2 == b.rs2 &&
+           a.addr == b.addr && a.id == b.id && a.flushPipe == b.flushPipe &&
+           a.hv == b.hv && a.hg == b.hg;
+}
+
+inline bool sameMemTlbCsr(const MemTlbCsrBundle& a, const MemTlbCsrBundle& b) noexcept {
+    return a.satp_mode == b.satp_mode && a.satp_asid == b.satp_asid &&
+           a.satp_ppn == b.satp_ppn && a.satp_changed == b.satp_changed &&
+           a.vsatp_mode == b.vsatp_mode && a.vsatp_asid == b.vsatp_asid &&
+           a.vsatp_ppn == b.vsatp_ppn && a.vsatp_changed == b.vsatp_changed &&
+           a.hgatp_mode == b.hgatp_mode && a.hgatp_vmid == b.hgatp_vmid &&
+           a.hgatp_ppn == b.hgatp_ppn && a.hgatp_changed == b.hgatp_changed &&
+           a.mbmc_BME == b.mbmc_BME && a.mbmc_CMODE == b.mbmc_CMODE &&
+           a.mbmc_BCLEAR == b.mbmc_BCLEAR && a.mbmc_BMA == b.mbmc_BMA &&
+           a.priv_mxr == b.priv_mxr && a.priv_sum == b.priv_sum &&
+           a.priv_vmxr == b.priv_vmxr && a.priv_vsum == b.priv_vsum &&
+           a.priv_virt == b.priv_virt && a.priv_virt_changed == b.priv_virt_changed &&
+           a.priv_spvp == b.priv_spvp && a.priv_imode == b.priv_imode &&
+           a.priv_dmode == b.priv_dmode && a.priv_debug == b.priv_debug &&
+           a.mPBMTE == b.mPBMTE && a.hPBMTE == b.hPBMTE &&
+           a.pmm_mseccfg == b.pmm_mseccfg && a.pmm_menvcfg == b.pmm_menvcfg &&
+           a.pmm_henvcfg == b.pmm_henvcfg && a.pmm_hstatus == b.pmm_hstatus &&
+           a.pmm_senvcfg == b.pmm_senvcfg;
+}
+
+inline bool sameCustomCsrCtrl(const CustomCsrCtrlBundle& a, const CustomCsrCtrlBundle& b) noexcept {
+    return a.l1I_pf_enable == b.l1I_pf_enable && a.l2_pf_enable == b.l2_pf_enable &&
+           a.l1D_pf_enable == b.l1D_pf_enable && a.l1D_pf_train_on_hit == b.l1D_pf_train_on_hit &&
+           a.l1D_pf_enable_agt == b.l1D_pf_enable_agt && a.l1D_pf_enable_pht == b.l1D_pf_enable_pht &&
+           a.l1D_pf_active_threshold == b.l1D_pf_active_threshold &&
+           a.l1D_pf_active_stride == b.l1D_pf_active_stride &&
+           a.l1D_pf_stride_enable == b.l1D_pf_stride_enable &&
+           a.l2_pf_store_only == b.l2_pf_store_only && a.l2_pf_recv_enable == b.l2_pf_recv_enable &&
+           a.l2_pf_pbop_enable == b.l2_pf_pbop_enable && a.l2_pf_vbop_enable == b.l2_pf_vbop_enable &&
+           a.l2_pf_cdp_enable == b.l2_pf_cdp_enable &&
+           a.l2_pf_delay_latency == b.l2_pf_delay_latency &&
+           a.l1D_pf_stream_enable == b.l1D_pf_stream_enable &&
+           a.sbuffer_timeout == b.sbuffer_timeout &&
+           a.ldld_vio_check_enable == b.ldld_vio_check_enable &&
+           a.cache_error_enable == b.cache_error_enable &&
+           a.uncache_write_outstanding_enable == b.uncache_write_outstanding_enable &&
+           a.power_down_enable == b.power_down_enable &&
+           a.flush_l2_enable == b.flush_l2_enable &&
+           a.distribute_csr_w_valid == b.distribute_csr_w_valid &&
+           a.distribute_csr_w_addr == b.distribute_csr_w_addr &&
+           a.distribute_csr_w_data == b.distribute_csr_w_data;
+}
+
+inline bool sameTlbToPtwReq(const TlbToPtwReq& a, const TlbToPtwReq& b) noexcept {
+    return a.valid == b.valid && a.ready == b.ready && a.vpn == b.vpn &&
+           a.s2xlate == b.s2xlate && a.getGpa == b.getGpa &&
+           a.memidx_is_ld == b.memidx_is_ld && a.memidx_is_st == b.memidx_is_st &&
+           a.memidx_idx == b.memidx_idx;
+}
+
+struct MemBlockCoreInputSnapshot {
+    std::array<uint64_t, 3> lda_pc{};
+    std::array<uint16_t, 2> vec_fuOpType{};
+    std::array<bool, 2> vec_sq_f1{};
+    std::array<bool, 2> vec_sq_f2{};
+    std::array<uint8_t, 2> vec_sq_val{};
+    std::array<uint8_t, 2> vec_numLsElem{};
+    std::array<LqPtr, 2> vec_lqIdx{};
+    MemSfenceBundle sfence{};
+    MemTlbCsrBundle tlbCsr{};
+    CustomCsrCtrlBundle csrCtrl{};
+    bool pf_l2_enable = false;
+    bool pf_l1D_enable = false;
+    bool pf_l1D_train_on_hit = false;
+    bool pf_l1D_enable_agt = false;
+    bool pf_l1D_enable_pht = false;
+    bool pf_l1D_enable_stride = false;
+    bool pf_l1D_enable_stream = false;
+    bool pf_l2_pf_store_only = false;
+    bool pf_l2_tp_en = false;
+    bool pf_l2_bop_en = false;
+    bool pf_l2_pbop_en = false;
+    bool pf_l2_vbop_en = false;
+    bool flushSb = false;
+    bool wfiReq = false;
+    RobPtr352 lsq_pendingPtr{};
+    bool itlb_req_valid = false;
+    bool itlb_resp_ready = false;
+    TlbToPtwReq itlb_req_bits{};
+    std::array<L2ToL1HintBundle, 2> l2_hint{};
+    bool l2_tlb_req_valid = false;
+    uint64_t l2_tlb_req_vaddr = 0;
+    bool l2_tlb_req_isPrefetch = false;
+};
+
+inline MemBlockCoreInputSnapshot captureMemBlockInputs(const MemBlock::IO& mb) noexcept {
+    MemBlockCoreInputSnapshot s{};
+    for (size_t i = 0; i < 3; ++i) {
+        s.lda_pc[i] = mb.intIssue_lda[i].pc;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        s.vec_fuOpType[i]  = mb.vecIssue[i].fuOpType;
+        s.vec_sq_f1[i]     = mb.vecIssue[i].sqIdx_first_flag;
+        s.vec_sq_f2[i]     = mb.vecIssue[i].sqIdx_second_flag;
+        s.vec_sq_val[i]    = mb.vecIssue[i].sqIdx_value;
+        s.vec_numLsElem[i] = mb.vecIssue[i].numLsElem;
+        s.vec_lqIdx[i]     = mb.vecIssue[i].lqIdx;
+    }
+    s.sfence  = mb.sfence;
+    s.tlbCsr  = mb.tlbCsr;
+    s.csrCtrl = mb.csrCtrl;
+    s.pf_l2_enable         = mb.pf_l2_enable;
+    s.pf_l1D_enable        = mb.pf_l1D_enable;
+    s.pf_l1D_train_on_hit  = mb.pf_l1D_train_on_hit;
+    s.pf_l1D_enable_agt    = mb.pf_l1D_enable_agt;
+    s.pf_l1D_enable_pht    = mb.pf_l1D_enable_pht;
+    s.pf_l1D_enable_stride = mb.pf_l1D_enable_stride;
+    s.pf_l1D_enable_stream = mb.pf_l1D_enable_stream;
+    s.pf_l2_pf_store_only  = mb.pf_l2_pf_store_only;
+    s.pf_l2_tp_en          = mb.pf_l2_tp_en;
+    s.pf_l2_bop_en         = mb.pf_l2_bop_en;
+    s.pf_l2_pbop_en        = mb.pf_l2_pbop_en;
+    s.pf_l2_vbop_en        = mb.pf_l2_vbop_en;
+    s.flushSb        = mb.flushSb;
+    s.wfiReq         = mb.wfiReq;
+    s.lsq_pendingPtr = mb.lsq_pendingPtr;
+    s.itlb_req_valid  = mb.itlb_req_valid;
+    s.itlb_resp_ready = mb.itlb_resp_ready;
+    s.itlb_req_bits   = mb.itlb_req_bits;
+    s.l2_hint         = mb.l2_hint;
+    s.l2_tlb_req_valid = mb.l2_tlb_req.req_valid;
+    if (mb.l2_tlb_req.req_valid) {
+        s.l2_tlb_req_vaddr      = mb.l2_tlb_req.req_vaddr;
+        s.l2_tlb_req_isPrefetch = mb.l2_tlb_req.req_isPrefetch;
+    }
+    return s;
+}
+
+inline bool sameMemBlockInputs(const MemBlockCoreInputSnapshot& a,
+                               const MemBlockCoreInputSnapshot& b) noexcept {
+    if (a.lda_pc != b.lda_pc) return false;
+    if (a.vec_fuOpType != b.vec_fuOpType || a.vec_sq_f1 != b.vec_sq_f1 ||
+        a.vec_sq_f2 != b.vec_sq_f2 || a.vec_sq_val != b.vec_sq_val ||
+        a.vec_numLsElem != b.vec_numLsElem ||
+        a.vec_lqIdx[0] != b.vec_lqIdx[0] || a.vec_lqIdx[1] != b.vec_lqIdx[1]) return false;
+    if (!sameMemSfence(a.sfence, b.sfence) ||
+        !sameMemTlbCsr(a.tlbCsr, b.tlbCsr) ||
+        !sameCustomCsrCtrl(a.csrCtrl, b.csrCtrl)) return false;
+    if (a.pf_l2_enable != b.pf_l2_enable || a.pf_l1D_enable != b.pf_l1D_enable ||
+        a.pf_l1D_train_on_hit != b.pf_l1D_train_on_hit ||
+        a.pf_l1D_enable_agt != b.pf_l1D_enable_agt ||
+        a.pf_l1D_enable_pht != b.pf_l1D_enable_pht ||
+        a.pf_l1D_enable_stride != b.pf_l1D_enable_stride ||
+        a.pf_l1D_enable_stream != b.pf_l1D_enable_stream ||
+        a.pf_l2_pf_store_only != b.pf_l2_pf_store_only ||
+        a.pf_l2_tp_en != b.pf_l2_tp_en ||
+        a.pf_l2_bop_en != b.pf_l2_bop_en ||
+        a.pf_l2_pbop_en != b.pf_l2_pbop_en ||
+        a.pf_l2_vbop_en != b.pf_l2_vbop_en) return false;
+    if (a.flushSb != b.flushSb || a.wfiReq != b.wfiReq ||
+        a.lsq_pendingPtr != b.lsq_pendingPtr) return false;
+    if (a.itlb_req_valid != b.itlb_req_valid ||
+        a.itlb_resp_ready != b.itlb_resp_ready ||
+        !sameTlbToPtwReq(a.itlb_req_bits, b.itlb_req_bits)) return false;
+    for (size_t i = 0; i < 2; ++i) {
+        if (a.l2_hint[i].valid != b.l2_hint[i].valid ||
+            a.l2_hint[i].sourceId != b.l2_hint[i].sourceId ||
+            a.l2_hint[i].isKeyword != b.l2_hint[i].isKeyword) return false;
+    }
+    if (a.l2_tlb_req_valid != b.l2_tlb_req_valid) return false;
+    if (a.l2_tlb_req_valid &&
+        (a.l2_tlb_req_vaddr != b.l2_tlb_req_vaddr ||
+         a.l2_tlb_req_isPrefetch != b.l2_tlb_req_isPrefetch)) return false;
+    return true;
+}
+
+inline bool hasStep4ActiveSignals(const MemBlock::IO& mb) noexcept {
+    if (mb.redirect.valid) return true;
+    for (const auto& ld : mb.intIssue_lda) if (ld.valid) return true;
+    for (const auto& st : mb.intIssue_sta) if (st.valid) return true;
+    for (const auto& sd : mb.intIssue_std) if (sd.valid) return true;
+    for (const auto& vi : mb.vecIssue)     if (vi.valid) return true;
+    for (const auto& eq : mb.enqLsq_req) {
+        if (eq.valid || eq.needAlloc != 0 || eq.iqAccept) return true;
+    }
+    for (const bool wv : mb.wakeupToLRQ_valid) if (wv) return true;
+    return false;
+}
+
 } // namespace
 
 // =========================================================================
@@ -163,6 +348,7 @@ XSCore::XSCore()
       backend(std::make_unique<Backend>()),
       memblock(std::make_unique<MemBlock>()),
       in_reset(true) {
+    frontend->setFastCoreMode(true);
     reset(true);
 }
 
@@ -1126,8 +1312,9 @@ void XSCore::evalComb(bool rst) {
     for (auto& st : memblock->io.intIssue_sta) st.valid = false;
     for (auto& sd : memblock->io.intIssue_std) sd.valid = false;
     for (auto& vi : memblock->io.vecIssue)     vi.valid = false;
-    for (auto& eq : memblock->io.enqLsq_req)   { eq.valid = false; eq.needAlloc = 0; eq.iqAccept = false; }
+    for (auto& eq : memblock->io.enqLsq_req)   { eq = {}; eq.iqAccept = false; }
     memblock->io.wakeupToLRQ_valid.fill(false);
+    const MemBlockCoreInputSnapshot step1_mb_inputs = captureMemBlockInputs(memblock->io);
     memblock->evalComb();
 
     // 2. Expose cycle-T Moore (.q) outputs from Backend (toMemExu, wakeupToLRQ, wakeUpToDispatch)
@@ -1142,7 +1329,10 @@ void XSCore::evalComb(bool rst) {
     wireCtrlAndBackendToMem();
     const auto prev_iq_accept = ctrlblock->io_toMem_lsqEnqIO_iqAccept;
     const bool prev_redir_v   = ctrlblock->io_redirect.valid;
-    memblock->evalComb();
+    if (hasStep4ActiveSignals(memblock->io) ||
+        !sameMemBlockInputs(step1_mb_inputs, captureMemBlockInputs(memblock->io))) {
+        memblock->evalComb();
+    }
 
     // 5. Final Backend pass: latches Dispatch uops, flushes, cycle-T MemBlock wakeup[0..2] & STD writeback
     wireCtrlAndMemToBackend();
@@ -1235,6 +1425,7 @@ XSTile::XSTile()
     : core(std::make_unique<XSCore>()),
       l2_cache(std::make_unique<CoupledL2>()),
       current_reset(true) {
+    l2_cache->setFastTileMode(true);
     reset();
 }
 
@@ -1355,6 +1546,58 @@ void XSTile::evalComb(bool tile_reset) {
     l2_cache->pf_recv_in.addr_valid = false;
     l2_cache->l2_tlb_req.resp_valid = false;
 
+    struct L2CoreInputSnapshot {
+        l2::PfRecvInBundle pf_recv;
+        l2::PfCtrlFromCoreBundle pf_ctrl;
+        bool resp_valid;
+        uint64_t resp_paddr_0;
+        uint8_t resp_pbmt;
+        bool resp_miss;
+        bool resp_excp_gpf_ld;
+        bool resp_excp_pf_ld;
+        bool resp_excp_af_ld;
+        bool pmp_resp_ld;
+        bool pmp_resp_mmio;
+    };
+    auto captureL2CoreInputs = [&]() noexcept -> L2CoreInputSnapshot {
+        return L2CoreInputSnapshot{
+            l2_cache->pf_recv_in,
+            l2_cache->pfCtrlFromCore,
+            l2_cache->l2_tlb_req.resp_valid,
+            l2_cache->l2_tlb_req.resp_paddr_0,
+            l2_cache->l2_tlb_req.resp_pbmt,
+            l2_cache->l2_tlb_req.resp_miss,
+            l2_cache->l2_tlb_req.resp_excp_gpf_ld,
+            l2_cache->l2_tlb_req.resp_excp_pf_ld,
+            l2_cache->l2_tlb_req.resp_excp_af_ld,
+            l2_cache->l2_tlb_req.pmp_resp_ld,
+            l2_cache->l2_tlb_req.pmp_resp_mmio,
+        };
+    };
+    auto sameL2CoreInputs = [](const L2CoreInputSnapshot& a,
+                               const L2CoreInputSnapshot& b) noexcept -> bool {
+        return a.pf_recv.addr_valid == b.pf_recv.addr_valid &&
+               (!a.pf_recv.addr_valid ||
+                (a.pf_recv.addr == b.pf_recv.addr &&
+                 a.pf_recv.pf_source == b.pf_recv.pf_source)) &&
+               a.pf_ctrl.l2_pf_master_en == b.pf_ctrl.l2_pf_master_en &&
+               a.pf_ctrl.l2_pf_recv_en == b.pf_ctrl.l2_pf_recv_en &&
+               a.pf_ctrl.l2_pbop_en == b.pf_ctrl.l2_pbop_en &&
+               a.pf_ctrl.l2_vbop_en == b.pf_ctrl.l2_vbop_en &&
+               a.pf_ctrl.l2_tp_en == b.pf_ctrl.l2_tp_en &&
+               a.pf_ctrl.l2_cdp_en == b.pf_ctrl.l2_cdp_en &&
+               a.pf_ctrl.l2_pf_delay_latency == b.pf_ctrl.l2_pf_delay_latency &&
+               a.resp_valid == b.resp_valid &&
+               a.resp_paddr_0 == b.resp_paddr_0 &&
+               a.resp_pbmt == b.resp_pbmt &&
+               a.resp_miss == b.resp_miss &&
+               a.resp_excp_gpf_ld == b.resp_excp_gpf_ld &&
+               a.resp_excp_pf_ld == b.resp_excp_pf_ld &&
+               a.resp_excp_af_ld == b.resp_excp_af_ld &&
+               a.pmp_resp_ld == b.pmp_resp_ld &&
+               a.pmp_resp_mmio == b.pmp_resp_mmio;
+    };
+    L2CoreInputSnapshot last_l2_inputs = captureL2CoreInputs();
     l2_cache->evalComb();
 
     // ---------------------------------------------------------------------
@@ -1548,7 +1791,11 @@ void XSTile::evalComb(bool tile_reset) {
         l2_cache->l2_tlb_req.pmp_resp_mmio    = core->io_l2_pmp_resp.mmio;
     };
     syncCoreToL2Prefetch();
-    l2_cache->evalComb();
+    L2CoreInputSnapshot cur_l2_inputs = captureL2CoreInputs();
+    if (!sameL2CoreInputs(last_l2_inputs, cur_l2_inputs)) {
+        l2_cache->evalComb();
+        last_l2_inputs = cur_l2_inputs;
+    }
 
     // ---------------------------------------------------------------------
     // Step 4: Settle TLXbar_5 (A, B, C, D, E) & TLXbar_6 (MMIO)
@@ -1642,7 +1889,11 @@ void XSTile::evalComb(bool tile_reset) {
     if (outer_ready_changed) {
         core->evalComb(false);
         syncCoreToL2Prefetch();
-        l2_cache->evalComb();
+        L2CoreInputSnapshot step4_l2_inputs = captureL2CoreInputs();
+        if (!sameL2CoreInputs(last_l2_inputs, step4_l2_inputs)) {
+            l2_cache->evalComb();
+            last_l2_inputs = step4_l2_inputs;
+        }
     }
 
     // Update ptw_l2_buf_a & ptw_l2_buf_d
@@ -2673,32 +2924,50 @@ void SimTop::syncMemoryToDifftest() {
             difftest.load_flash(nullptr, 0);
         }
     }
-    if (difftest.memcpy && getRam()->getRawPtr()) {
-        const size_t extent = std::min<size_t>(getRam()->getLoadedExtent(), getRam()->getCapacity());
+    auto mcpy = difftest.memcpy_init ? difftest.memcpy_init : difftest.memcpy;
+    if (mcpy && getRam() && getRam()->getRawPtr()) {
         uint8_t* base_ptr = getRam()->getRawPtr();
-        constexpr size_t kChunk = 65536ULL;
-        for (size_t off = 0; off < extent; off += kChunk) {
-            const size_t len = std::min<size_t>(kChunk, extent - off);
-            const uint8_t* p = base_ptr + off;
-            bool non_zero = false;
-            const size_t n64 = len / sizeof(uint64_t);
-            const auto* p64 = reinterpret_cast<const uint64_t*>(p);
-            for (size_t k = 0; k < n64; ++k) {
-                if (p64[k] != 0ULL) { non_zero = true; break; }
-            }
-            if (!non_zero) {
-                for (size_t k = n64 * sizeof(uint64_t); k < len; ++k) {
-                    if (p[k] != 0u) { non_zero = true; break; }
+        const uint64_t base_addr = getRam()->getBaseAddr();
+        const size_t cap = getRam()->getCapacity();
+        if (getRam()->hasTrackedSegments()) {
+            for (const auto& seg : getRam()->getNonZeroSegments()) {
+                if (seg.offset >= cap || seg.size == 0) {
+                    continue;
                 }
-            }
-            if (non_zero) {
-                auto mcpy = difftest.memcpy_init ? difftest.memcpy_init : difftest.memcpy;
+                const size_t len = std::min<size_t>(
+                    seg.size, cap - static_cast<size_t>(seg.offset));
                 mcpy(
-                    AXI4RAM::DefaultBaseAddr + off,
-                    base_ptr + off,
+                    base_addr + seg.offset,
+                    base_ptr + seg.offset,
                     len,
                     true /* DUT_TO_REF */
                 );
+            }
+        } else {
+            const size_t extent = std::min<size_t>(getRam()->getLoadedExtent(), cap);
+            constexpr size_t kChunk = 65536ULL;
+            for (size_t off = 0; off < extent; off += kChunk) {
+                const size_t len = std::min<size_t>(kChunk, extent - off);
+                const uint8_t* p = base_ptr + off;
+                bool non_zero = false;
+                const size_t n64 = len / sizeof(uint64_t);
+                const auto* p64 = reinterpret_cast<const uint64_t*>(p);
+                for (size_t k = 0; k < n64; ++k) {
+                    if (p64[k] != 0ULL) { non_zero = true; break; }
+                }
+                if (!non_zero) {
+                    for (size_t k = n64 * sizeof(uint64_t); k < len; ++k) {
+                        if (p[k] != 0u) { non_zero = true; break; }
+                    }
+                }
+                if (non_zero) {
+                    mcpy(
+                        base_addr + off,
+                        base_ptr + off,
+                        len,
+                        true /* DUT_TO_REF */
+                    );
+                }
             }
         }
     }

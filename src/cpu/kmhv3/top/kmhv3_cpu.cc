@@ -69,44 +69,70 @@ void KMHv3CPU::tick() {
         return;
     }
 
-    if (max_cycles > 0 && sim_top->getCycle() > max_cycles + 3ULL) {
-        sim_top->closeTraceFile();
-        sim_finished = true;
-        exitSimLoop("KMHv3 max cycles reached", 0);
-        return;
-    }
+    static constexpr uint64_t kMaxBatchCycles = 4096ULL;
+    const Tick cur_t = curTick();
+    const Tick period = clockPeriod();
+    uint64_t batch_limit = 1ULL;
 
-    const SimTop::StepSummary sum = sim_top->stepCycle();
-
-    if (sum.difftest_error) {
-        sim_top->closeTraceFile();
-        sim_finished = true;
-        fatal("KMHv3 NEMU Difftest ABORT at pc (cycle=%lu): %s\n",
-              sim_top->getCycle(), sum.difftest_msg.c_str());
-        return;
-    }
-
-    if (sum.has_trap) {
-        sim_top->closeTraceFile();
-        sim_finished = true;
-        if (sum.trap_code == 0) {
-            exitSimLoop("KMHv3 workload completed (GOOD TRAP)", 0);
-            return;
+    if (period > 0) {
+        EventQueue* eq = curEventQueue();
+        if (eq->empty()) {
+            batch_limit = kMaxBatchCycles;
         } else {
-            fatal("KMHv3 BAD TRAP at pc=0x%lx: a0 = 0x%lx\n",
-                  sum.trap_pc, sum.trap_code);
+            const Tick next_ev = eq->nextTick();
+            if (next_ev > cur_t) {
+                const uint64_t safe_steps = ((next_ev - cur_t - 1ULL) / period) + 1ULL;
+                batch_limit = std::min<uint64_t>(safe_steps, kMaxBatchCycles);
+            }
+        }
+    }
+
+    uint64_t executed = 0ULL;
+    for (uint64_t k = 0; k < batch_limit; ++k) {
+        const Tick cur_batch_tick = cur_t + k * period;
+
+        if (max_cycles > 0 && sim_top->getCycle() > max_cycles + 3ULL) {
+            sim_top->closeTraceFile();
+            sim_finished = true;
+            exitSimLoop("KMHv3 max cycles reached", 0, cur_batch_tick);
+            return;
+        }
+
+        const SimTop::StepSummary sum = sim_top->stepCycle();
+        ++executed;
+
+        if (sum.difftest_error) {
+            sim_top->closeTraceFile();
+            sim_finished = true;
+            curEventQueue()->setCurTick(cur_batch_tick);
+            fatal("KMHv3 NEMU Difftest ABORT at pc (cycle=%lu): %s\n",
+                  sim_top->getCycle(), sum.difftest_msg.c_str());
+            return;
+        }
+
+        if (sum.has_trap) {
+            sim_top->closeTraceFile();
+            sim_finished = true;
+            if (sum.trap_code == 0) {
+                exitSimLoop("KMHv3 workload completed (GOOD TRAP)", 0, cur_batch_tick);
+                return;
+            } else {
+                curEventQueue()->setCurTick(cur_batch_tick);
+                fatal("KMHv3 BAD TRAP at pc=0x%lx: a0 = 0x%lx\n",
+                      sum.trap_pc, sum.trap_code);
+                return;
+            }
+        }
+
+        if (max_insts > 0 && sim_top->getRetiredInsts() >= max_insts) {
+            sim_top->closeTraceFile();
+            sim_finished = true;
+            exitSimLoop("KMHv3 max instructions reached", 0, cur_batch_tick);
             return;
         }
     }
 
-    if (max_insts > 0 && sim_top->getRetiredInsts() >= max_insts) {
-        sim_top->closeTraceFile();
-        sim_finished = true;
-        exitSimLoop("KMHv3 max instructions reached", 0);
-        return;
-    }
-
-    schedule(tickEvent, clockEdge(Cycles(1)));
+    schedule(tickEvent, period > 0 ? (cur_t + executed * period) : clockEdge(Cycles(1)));
 }
 
 } // namespace gem5::kmhv3

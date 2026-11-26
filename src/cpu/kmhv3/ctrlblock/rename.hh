@@ -55,8 +55,8 @@ public:
     std::array<bool, RabCommitWidth> io_need_free{};
     SnapshotPort io_snpt{};
 
-    Reg<std::array<uint8_t, NumLogicRegs>> spec_table_reg{};
-    Reg<std::array<uint8_t, NumLogicRegs>> arch_table_reg{};
+    RegInit<std::array<uint8_t, NumLogicRegs>> spec_table_reg{};
+    RegInit<std::array<uint8_t, NumLogicRegs>> arch_table_reg{};
     Reg<std::array<uint8_t, RabCommitWidth>> old_pdest_reg{};
     Reg<std::array<bool, RabCommitWidth>> need_free_reg{};
 
@@ -254,7 +254,7 @@ public:
     std::array<bool, CommitWidth> io_commit_archAlloc{};
     SnapshotPort io_snpt{};
 
-    Reg<std::array<uint8_t, ListSize>> freeList_reg{};
+    RegInit<std::array<uint8_t, ListSize>> freeList_reg{};
     Reg<Ptr> headPtr_reg{Ptr(false, 0)};
     Reg<Ptr> archHeadPtr_reg{Ptr(false, 0)};
     Reg<Ptr> tailPtr_reg{};

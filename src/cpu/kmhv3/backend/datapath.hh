@@ -42,7 +42,7 @@ public:
     };
 
 private:
-    std::array<Reg<uint64_t>, NumEntries> mem{};
+    std::array<ZeroReg<uint64_t>, NumEntries> mem{};
     std::array<std::array<Reg<uint8_t>, NumBanks>, NumReadPorts> raddr_regs{};
 
 public:
@@ -51,7 +51,7 @@ public:
     std::array<WritePort, NumWritePorts> writePorts{};
 
     IntPregFile() {
-        for (auto& m : mem) m = Reg<uint64_t>(0);
+        for (auto& m : mem) m = ZeroReg<uint64_t>{};
         for (auto& rp : raddr_regs)
             for (auto& b : rp) b = Reg<uint8_t>(0);
     }
@@ -113,7 +113,7 @@ public:
     };
 
 private:
-    std::array<Reg<TData>, NumEntries> mem{};
+    std::array<ZeroReg<TData>, NumEntries> mem{};
     std::array<Reg<uint8_t>, NumReadPorts> raddr_regs{};
 
 public:
@@ -122,7 +122,7 @@ public:
     std::array<WritePort, NumWritePorts> writePorts{};
 
     SimplePregFile() {
-        for (auto& m : mem) m = Reg<TData>(TData{});
+        for (auto& m : mem) m = ZeroReg<TData>{};
         for (auto& r : raddr_regs) r = Reg<uint8_t>(0);
     }
 
@@ -149,6 +149,18 @@ public:
             }
             mem[i].write(hit ? wval : mem[i].read());
         }
+    }
+
+    [[nodiscard]] const TData& evalReadPortOnly(size_t p, uint8_t addr) noexcept {
+        uint8_t idx = raddr_regs[p].read();
+        rdata[p] = (idx < NumEntries) ? mem[idx].read() : TData{};
+        raddr[p] = addr;
+        raddr_regs[p].write(addr);
+        return rdata[p];
+    }
+
+    void posedgeReadPortOnly(size_t p) noexcept {
+        raddr_regs[p].posedge();
     }
 
     void posedge(bool rst = false) {

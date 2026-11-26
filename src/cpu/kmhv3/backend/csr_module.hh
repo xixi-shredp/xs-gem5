@@ -327,7 +327,7 @@ private:
         d.illegalInst_vsIsOff = true;
         return d;
     }
-    Reg<BackendCsrToDecodeOut> csrToDecode_reg{makeResetCsrToDecode()};
+    RegInit<BackendCsrToDecodeOut> csrToDecode_reg{makeResetCsrToDecode()};
     Reg<TlbPmmRegBundle> tlbPmm_reg{};
 
     // 1:1 ExeUnitImp.sv:1844,1942 2-cycle DelayN on robio.exception and robDeqPtr

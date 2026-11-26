@@ -330,6 +330,21 @@ void Frontend::evalComb() {
     }
 }
 
+void Frontend::exposeMooreOutputs() {
+    ibuffer->evalOutputs(io);
+    static const ItlbPtwRespBundle kEmptyPtwResp{};
+    itlb->evalRespPhase(tlbCsrDelay.read(), sfenceDelay.read(), false,
+                        io.ptw_req_0_ready, io.ptw_resp_valid, kEmptyPtwResp);
+    io.ptw_req_0_valid   = itlb->getPtwReqValid();
+    io.ptw_req_0_vpn     = itlb->getPtwReqVpn();
+    io.ptw_req_0_s2xlate = itlb->getPtwReqS2xlate();
+    io.ptw_resp_ready    = itlb->getPtwRespReady();
+    io.wfi_wfiSafe       = wfiSafeDelay.read();
+    io.error_ecc_valid   = errReg2_valid_q;
+    io.error_ecc_bits    = errReg2_bits_q;
+    ptw_ready            = !in_reset && io.ptw_resp_ready;
+}
+
 void Frontend::posedge() {
     uint64_t resetVecByte = (io.reset_vector_addr & maskBits(47)) << 1;
     if (in_reset) {
@@ -364,7 +379,11 @@ void Frontend::posedge() {
         pc += 32;
     }
 
-    evalComb();
+    if (fast_core_mode) {
+        exposeMooreOutputs();
+    } else {
+        evalComb();
+    }
 }
 
 } // namespace gem5::kmhv3
